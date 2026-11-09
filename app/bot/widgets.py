@@ -1,4 +1,4 @@
-"""Telegram widgets (Bot API 10.4): mini-HTML the agent sends into the chat.
+"""Telegram widgets (Bot API 10.4, released 2026-11-09): mini-HTML the agent sends into the chat.
 
 A widget is one self-contained HTML document (inline CSS and JS, ``data:`` images only) that every
 Telegram client runs in a sandbox with no network and draws inside the message bubble
@@ -9,6 +9,10 @@ widget is, forwards included, as of the forward). With ``allow_queries`` the wid
 bot (``TelegramWidget.request(data)`` in a tap handler): the bot gets a ``widget_query`` update and
 answers it within 15 s (``answerWidgetQuery``); ``bot/handlers/widget_queries.py`` turns such a tap
 into an agent turn.
+
+Production limits of Bot API 10.4 (its changelog): widgets can be sent to private chats only, and a sent widget
+has protected content, so it cannot be forwarded (or copied). ``allowed_in`` keeps the tools out of group chats
+(negative chat ids) unless ``WIDGETS_IN_GROUPS`` says otherwise (the test environment allows groups).
 
 aiogram 3.31 speaks Bot API 10.3, so the three methods the bot uses are declared here
 (``SendWidget``, ``EditMessageWidgetData``, ``AnswerWidgetQuery``) and called as ``await bot(m)``:
@@ -60,6 +64,9 @@ MAX_WIDGETS = 50  # records kept per user (oldest dropped)
 MAX_NAME_CHARS = 64
 MAX_FILE_BYTES = 1024 * 1024  # a registry file larger than this reads as broken
 
+# Bot API 10.4 in production: private chats only ("Currently, in the production environment, widgets can be sent
+# only to private chats"). WIDGETS_IN_GROUPS=true offers the tools in groups too (the test environment).
+GROUPS_ENABLED = os.getenv("WIDGETS_IN_GROUPS", "").strip().lower() in ("1", "true", "yes", "on")
 PROBE_TIMEOUT = 10.0  # seconds the startup probe waits for the Bot API server
 PROBE_CHAT_ID = 0  # no chat has this id: a server that knows sendWidget refuses it (400), nothing is sent
 UNSUPPORTED_TEXT = (
@@ -123,9 +130,19 @@ def unsupported() -> str | None:
 
 
 def available() -> bool:
-    """Whether the widget tools are offered to the agent: the server is not known to lack them
-    (the probe said yes, or it could not tell and the first call will)."""
+    """Whether the server can send widgets: it is not known to lack them (the probe said yes, or it
+    could not tell and the first call will)."""
     return _unsupported is None
+
+
+def allowed_in(chat_id: Any) -> bool:
+    """Whether widgets can go to this chat: a private chat (a positive id), or any chat with ``GROUPS_ENABLED``."""
+    if GROUPS_ENABLED:
+        return True
+    try:
+        return int(chat_id) > 0
+    except (TypeError, ValueError):
+        return False
 
 
 def mark_unsupported(reason: str) -> None:

@@ -314,7 +314,7 @@ async def test_telegram_refusals_reach_the_agent_with_a_hint(env):
     bot = FakeBot()
     bot.fail["sendWidget"] = bad_request("Bad Request: INPUT_MEDIA_WIDGET_NOT_ALLOWED")
     result = await WidgetTools(USER, sender(bot)).execute_tool("send_widget", {"html": GOOD_HTML, "name": "x"})
-    assert result.startswith("Error: Telegram refused the widget") and "private chats and groups" in result
+    assert result.startswith("Error: Telegram refused the widget") and "private chats only" in result
     assert widgets.load(USER) == [] and widgets.unsupported() is None
 
 
@@ -580,6 +580,59 @@ async def test_a_state_refusal_gets_the_state_hint(env):
     bot.fail["sendWidget"] = bad_request("Bad Request: INPUT_MEDIA_WIDGET_DATA_TOO_LARGE")
     result = await WidgetTools(USER, sender(bot)).execute_tool("send_widget", {"html": GOOD_HTML, "name": "x"})
     assert "1024 bytes" in result and "compressed" not in result
+
+
+# ---- Bot API 10.4 as released (2026-11-09) -------------------------------------------------------
+def test_widgets_go_to_private_chats_only_unless_groups_are_enabled(monkeypatch):
+    """Production 10.4: "widgets can be sent only to private chats". Groups have negative chat ids."""
+    assert widgets.allowed_in("42") and widgets.allowed_in(42)
+    assert not widgets.allowed_in("-100123") and not widgets.allowed_in("-5") and not widgets.allowed_in("x")
+    assert widget_tools.widgets_available("42") and not widget_tools.widgets_available("-100123")
+    monkeypatch.setattr(widgets, "GROUPS_ENABLED", True)  # WIDGETS_IN_GROUPS=true (the test environment)
+    assert widgets.allowed_in("-100123") and widget_tools.widgets_available("-100123")
+
+
+def official_query(kind: dict | None, data="refresh", **extra):
+    """A widget_query exactly as telegram-bot-api 10.4 writes it (Client::JsonWidgetQuery)."""
+    q = {"id": "5512", "from": {"id": 42, "is_bot": False, "first_name": "Alice"}, "chat": CHAT, "message_id": 901,
+         "chat_instance": "-6033", "data": data, **extra}
+    if kind is not None:
+        q["type"] = kind
+    return q
+
+
+async def test_the_official_widget_query_reaches_the_agent(env, chat):
+    add("Dash", 901)
+    bot = FakeBot()
+    assert await wq.handle_query(bot, official_query({"type": "data"}, widget_id="777")) == wq.ACK
+    assert bot.of("answerWidgetQuery")[0].widget_query_id == "5512"
+    (job,) = chat.queue.jobs
+    await job.run(SimpleNamespace())
+    assert '"refresh"' in chat.turns[0]["prompt"]
+
+
+@pytest.mark.parametrize("kind", [
+    {"type": "sign_data", "wallet": {"address": "UQ...", "amount": "0"}, "sign_data": "x"},
+    {"type": "sent_transaction", "wallet": {"address": "UQ...", "amount": "0"}, "msg_hash": "ab"},
+])
+async def test_ton_wallet_queries_are_refused(env, chat, kind):
+    add("Dash", 901)
+    bot = FakeBot()
+    outcome = await wq.handle_query(bot, official_query(kind))
+    assert outcome["ok"] is False and "wallet" in outcome["error"]
+    assert answers(bot) == [outcome] and chat.queue.jobs == []
+
+
+def test_a_reply_to_a_widget_says_so():
+    from bot import message_context
+
+    widget_message = Message.model_validate({
+        "message_id": 901, "date": 1, "chat": CHAT, "from": {"id": 777, "is_bot": True, "first_name": "GALL"},
+        "widget": {"id": "9", "html": "<b>x</b>", "chat_data": "{}"},  # Message.widget of 10.4 (Client::JsonWidget)
+    })
+    assert message_context._media_kind(widget_message) == "a widget"
+    plain = Message.model_validate({"message_id": 902, "date": 1, "chat": CHAT, "text": "hi"})
+    assert message_context._media_kind(plain) == ""
 
 
 # ---- the dispatcher ------------------------------------------------------------------------------

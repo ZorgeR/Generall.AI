@@ -364,6 +364,15 @@ async def test_widget_tools_are_not_offered_when_the_bot_api_server_lacks_them(a
     assert PROMPT_NOTES not in system
 
 
+def test_widget_tools_are_not_offered_in_a_group_chat(agents_main):
+    """Bot API 10.4 delivers widgets to private chats only: a group (negative chat id) gets no widget tools."""
+    group = agents_main.ChainOfThoughtAgent(user_id="-1001234", user_settings=settings())
+    private = agents_main.ChainOfThoughtAgent(user_id="42", user_settings=settings())
+    assert group.widget_tools is None and private.widget_tools is not None
+    names = {tool.get("name") for tool in group.agent.get_tools_schema()}
+    assert "send_widget" not in names and "send_widget" in {tool.get("name") for tool in private.agent.get_tools_schema()}
+
+
 # ---- messages sent while the turn starts ------------------------------------------------------------
 def inbox_with(*texts):
     """A real turn inbox already holding ``texts``, as if the user wrote them while the turn was starting."""

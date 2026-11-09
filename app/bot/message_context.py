@@ -153,6 +153,10 @@ def _media_kind(m: Any) -> str:
     if m.contact is not None:
         name = " ".join(p for p in (m.contact.first_name, m.contact.last_name) if p)
         return f"a contact: {name}" if name else "a contact"
+    from bot.widgets import raw_field  # Bot API 10.4: aiogram 3.31 keeps Message.widget in model_extra
+
+    if raw_field(m, "widget") is not None:
+        return "a widget"
     return ""
 
 

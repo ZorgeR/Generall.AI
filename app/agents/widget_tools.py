@@ -8,7 +8,8 @@ returns the authoring guide (``WIDGET_GUIDE``), read once before writing the fir
 static prompt carries only the short ``PROMPT_NOTES``. Taps that ask the bot
 (``TelegramWidget.request``) come back as agent turns: ``bot/handlers/widget_queries.py``.
 
-Listed only while the Bot API server supports widgets (``widgets_available``: the startup probe, or a 404 since).
+Listed only while the Bot API server supports widgets (``widgets_available``: the startup probe, or a 404 since)
+and in private chats (Bot API 10.4 in production: private chats only; a sent widget cannot be forwarded).
 Runs in the bot process (one Bot API call per tool; registry and file I/O in worker threads),
 never sandboxed: ``tool_integrator.py`` must never name this class or its methods
 (``tests/test_widgets.py`` guards it).
@@ -28,11 +29,12 @@ from bot import widgets
 
 logger = logging.getLogger(__name__)
 
-def widgets_available() -> bool:
+def widgets_available(user_id: str | None = None) -> bool:
     """Whether ChainOfThoughtAgent lists the widget tools: not when the Bot API server is known to lack
-    them (``bot.widgets.probe`` at startup, or a 404 since). A tool the agent cannot use would still be
-    offered to the user and called."""
-    return widgets.available()
+    them (``bot.widgets.probe`` at startup, or a 404 since), nor in a chat widgets cannot go to (a group,
+    while Bot API 10.4 allows private chats only: ``widgets.allowed_in``). A tool the agent cannot use would
+    still be offered to the user and called."""
+    return widgets.available() and (user_id is None or widgets.allowed_in(user_id))
 
 
 HTML_DIR = "widgets"  # workspace folder of the sent HTML (data/<uid>/widgets/<name>-<hex>.html)
@@ -145,9 +147,11 @@ LIMITS
 - Draw the first frame synchronously; animate with CSS or requestAnimationFrame, changing only what moved.
 
 STATE AND TAPS IN THIS BOT
+- Telegram delivers widgets to private chats only, and a sent widget is protected: it cannot be forwarded,
+  copied or saved, so it lives in this chat alone.
 - The widget's state is two texts of at most 1024 bytes each that only you write: chat_data (this message in
-  this chat; never forwarded: personal details) and public_data (also shown by forwards, frozen as of the
-  forward). Pass them to send_widget as compact JSON (short keys, rounded numbers) and change them with
+  this chat: use it for the widget's data) and public_data (meant for what a forwarded copy shows; forwards are
+  not possible today, so you rarely need it). Pass them to send_widget as compact JSON (short keys, rounded numbers) and change them with
   update_widget(widget, chat_data / public_data): silent, no new message; the widget gets chatDataChanged /
   publicDataChanged and redraws. So write ONE draw() that renders everything from the state, call it at load
   and on both events. Put changing data (prices, scores, items, progress) in the state, not in the HTML.
@@ -234,8 +238,8 @@ class WidgetTools:
                         "html_file": {"type": "string", "description": "Instead of html: a workspace file holding the widget's HTML (e.g. one you built or minified with code, or widgets/<file>.html of an earlier widget)."},
                         "name": {"type": "string", "description": "A short name to refer to it later (e.g. 'BTC dashboard')."},
                         "caption": {"type": "string", "description": "Optional text under the widget: the preview text in the chat list and what older Telegram apps show instead. Omit it for a clean card."},
-                        "chat_data": {"type": "string", "description": state_doc.format(field="chatData", event="chatDataChanged") + " The chat state: stays with this message, never forwarded."},
-                        "public_data": {"type": "string", "description": state_doc.format(field="publicData", event="publicDataChanged") + " The shared state: forwards show it as of the forward."},
+                        "chat_data": {"type": "string", "description": state_doc.format(field="chatData", event="chatDataChanged") + " The chat state: put the widget's data here."},
+                        "public_data": {"type": "string", "description": state_doc.format(field="publicData", event="publicDataChanged") + " The shared state, for what a forwarded copy would show (sent widgets cannot be forwarded today); usually omit it."},
                         "allow_queries": {"type": "boolean", "description": "Let taps ask you: TelegramWidget.request(data) in a click handler becomes a [Widget request] turn for you. Default false."},
                         "width": {"type": "integer", "description": "Fixed width in CSS px (200-600); 0 or omitted = the bubble's width (recommended)."},
                         "height": {"type": "integer", "description": "Fixed height in CSS px (50-600); 0 or omitted = the content's height (recommended)."},
@@ -378,7 +382,7 @@ class WidgetTools:
         elif "TOO_LARGE" in upper:
             hint = f" The server counts more than {widgets.MAX_PACKED_BYTES} bytes compressed (here {packed}): make it smaller."
         elif "NOT_ALLOWED" in upper:
-            hint = " Widgets can be sent to private chats and groups only (not channels)."
+            hint = " Telegram delivers widgets to private chats only for now."
         elif "SEND_PHOTOS_FORBIDDEN" in upper or "not enough rights" in text.lower():
             hint = " The bot may not send media in this chat."
         elif "HTML_INVALID" in upper:

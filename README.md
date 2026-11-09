@@ -333,10 +333,11 @@ chat when the widget change says it all). Messages you send while it works reach
 
 The agent checks every widget against Telegram's limits (32 KB of HTML, 4 KB compressed) and the features the
 apps remove (text inputs, outside files, network access) before sending it, keeps a copy of its HTML in your
-workspace (`widgets/`) and reuses it for the next version. Widgets need Bot API 10.4 on the Bot API server and a
-Telegram app recent enough to show them (older apps show the caption instead). The bot checks its server at
-startup and offers widgets only when it supports them; the local `telegram-bot-api` server, which every deploy
-updates, gains them once Telegram publishes the 10.4 server.
+workspace (`widgets/`) and reuses it for the next version. Widgets need Bot API 10.4 (released 2026-11-09) on the
+Bot API server and a Telegram app recent enough to show them (older apps show the caption instead). The bot checks
+its server at startup and offers widgets only when it supports them; every deploy updates the local
+`telegram-bot-api` server. For now Telegram delivers widgets to private chats only, and a sent widget cannot be
+forwarded, so the bot offers them in private chats.
 
 ### 💬 Replies, quotes and forwards
 

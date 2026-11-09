@@ -11,7 +11,7 @@ tool-use agent. Users send text / voice / photos / video / audio / documents in
 Telegram; the bot builds a prompt of content blocks (text, plus the photos and PDFs
 themselves as image/document blocks, with the replied-to or forwarded message quoted
 in front), runs a per-message agent loop with 57 built-in tools (52 while the video tools are off: they are listed only with Google Cloud
-Agent Platform credentials, `VIDEO_TOOLS`; 4 fewer while the Bot API server has no widgets) (files, web search and
+Agent Platform credentials, `VIDEO_TOOLS`; 4 fewer while the Bot API server has no widgets and in group chats) (files, web search and
 a headless page reader, code execution in a persistent per-user Docker sandbox, image/video
 generation, animated GIFs, documents out as pdf/docx/xlsx, Telegram widgets (interactive mini-HTML cards inside a
 message, Bot API 10.4, whose taps can ask the agent), reminders and scheduled tasks in the user's time
@@ -243,7 +243,7 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             topic (inject, ready Prepared, no 👀) or queues a turn (WIDGET_LABEL, WIDGET_HEADER, reply to the
                             widget, quiet marker; _Batch: requests while it waits join it, MAX_EVENTS; DEDUPE_SECONDS for
                             the same data; RATE_LIMIT per RATE_WINDOW per widget); widget_prompt; counts as a received
-                            message (quota)
+                            message (quota); TON wallet queries (type.type sign_data / sent_transaction) are refused
   reminders_store.py        RemindersStore (`reminders_store` singleton): per-user locked JSON read/modify/write;
                             calculate_next_trigger steps daily/weekly/monthly in the reminder's zone and skips days
                             outside `weekdays`; clean_weekdays, first_allowed_trigger, WEEKDAY_NAMES
@@ -407,16 +407,19 @@ Deployment facts that are easy to get wrong:
   on an old checkout; against an older server the bot logs one warning and falls back to MarkdownV2
   for the rest of the process (`bot/rich.py` flag). Old Telegram clients show rich messages as
   "unsupported message"; users turn them off per chat in `/settings` → Rich Messages.
-- Widgets (`sendWidget`, Bot API 10.4) need a Bot API server that knows them. Every deploy already pulls
-  `aiogram/telegram-bot-api:latest` (`remote_deploy.sh`), but that image is built from tdlib/telegram-bot-api,
-  which was still 10.3 on 2026-11-06 (the image of 2026-11-05 is `10.3`): until Telegram publishes the 10.4 server
-  and the image is rebuilt, the local server answers `sendWidget` with a 404. `on_startup` asks it once
+- Widgets (`sendWidget`, Bot API 10.4, released 2026-11-09) need a Bot API server that knows them. Every deploy
+  already pulls `aiogram/telegram-bot-api:latest` (`remote_deploy.sh`); that image is built daily at 04:20 UTC from
+  tdlib/telegram-bot-api master (whose 10.4 commit landed 2026-11-09 12:28 UTC, after that day's clone: the image
+  of 2026-11-09 is still `10.3`), tagged with the source's version, so the first `10.4` / `latest` image comes from
+  the 2026-11-10 run. Until a deploy pulls it, the local server answers `sendWidget` with a 404. `on_startup` asks it once
   (`widgets.probe`: `sendWidget` to chat 0, nothing is sent; 400 = known, 404 = not) and without widget support the
   four widget tools and their notes are not offered at all (`widgets.available()`; one WARNING line); the first
   deploy after the image has 10.4 turns them on, with no code change (a restart re-probes). An unclear probe (no
   answer) keeps them listed and the first call's 404 turns them off. With `TELEGRAM_USE_LOCAL_API=false` the bot
-  talks to Telegram's cloud server, which has widgets once 10.4 is released there (widget-sandbox v0.6.0 of
-  2026-11-02 still sent them through the beta endpoint `https://api.telegram.org/beta`). Polling asks for
+  talks to Telegram's cloud server, which has 10.4 since the release. Production limits of 10.4: widgets go to
+  private chats only (the tools are not offered in groups, `widgets.allowed_in`; `WIDGETS_IN_GROUPS=true` for the
+  test environment), a sent widget has protected content (no forwards or copies) and inline results cannot carry
+  widgets. Polling asks for
   `widget_query` updates (`bot.app.allowed_updates`); a server without them ignores the name. Telegram apps below
   layer 233 show a widget as unsupported media with its caption.
 - The `bot` service runs `privileged: true` with `network_mode: host`. Host networking is what lets it
@@ -586,7 +589,10 @@ execution between host and sandbox.
   changes the widget leaves no message). Requests of the same widget arriving while that turn waits join it
   (`_Batch.events`, at most `MAX_EVENTS` 10); the same data again within `DEDUPE_SECONDS` (2 s) is acknowledged and
   dropped, and past `RATE_LIMIT` (6) accepted requests of one widget per `RATE_WINDOW` (60 s) the answer is
-  `{"ok":false,"error":"too many requests, wait a minute"}` (a widget asking in a loop). Unknown widgets, widgets without `allow_queries`, forwarded copies (`shared_widget_query`; the agent
+  `{"ok":false,"error":"too many requests, wait a minute"}` (a widget asking in a loop). The 10.4 payload (`id`,
+  `from`, `chat`, `message_id`, `chat_instance`, `type: {"type": "data" | "sign_data" | "sent_transaction", …}`,
+  `data`, `widget_id`) is read as JSON; only `type.type` "data" (or none) reaches the agent: TON wallet queries
+  get an error answer. Unknown widgets, widgets without `allow_queries`, forwarded copies (`shared_widget_query`; the agent
   sends no shared widgets), via-bot messages, unauthorized chats and an exhausted quota get `{"ok":false,"error":…}`
   and no turn. Each accepted request counts as a received message (`track_message_received(uid, "widget")`).
 - **Live turns: joining the running turn.** `run_turn` opens an inbox (`bot/inbox.py`) right before it builds
@@ -1069,7 +1075,7 @@ Bot API server below 10.4 no widget tools: 41 at the least):
 | SandboxTools (registered, awaited; only while sessions are on) | `sandbox_status`: when the sandbox and the browser close if unused (user's local time), memory, open tabs, stored logins size, saved packages, whether the user was warned; its `prompt_notes` carry the sandbox facts (30 min idle, the warning, what persists, fresh bash per command, `nohup` for background jobs, filtered internet, apt/pip persistence) | bot process (`manager.status` in to_thread); inherited by subagents |
 | BrowserTools (registered, awaited; only with `browser.enabled`) | the browser toolset members (`navigate`, `screenshot`, `zoom`, `left_click`, `right_click`, `middle_click`, `double_click`, `triple_click`, `hover`, `left_click_drag`, `left_mouse_down`, `left_mouse_up`, `mouse_move`, `scroll`, `scroll_to`, `type`, `key`, `hold_key`, `wait`, `read_page`, `find`, `get_page_text`, `form_input`, `new_tab`, `list_tabs`, `switch_tab`, `close_tab`; `javascript_exec`, `file_upload`, `read_console`, `read_network` disabled); `browser_confirm(summary)` (sends the current screenshot with ✅ Allow / ❌ Cancel through `bot/questions.ask`, 300 s; Allow = one sensitive action within 5 minutes, this turn only; only a tap grants it: a typed answer, `Answer.tapped` False, returns the text with "That is not a permission" and clears any allowance); `browser_show_screenshot(caption, region?)` (crop scaled up to 3x, e.g. a captcha for the user) | members: the user's browser container (`SessionManager.browser_call` in to_thread, 75 s); the two tools: bot process. Never given to subagents |
 | DocumentTools (registered, blocking) | `create_document` (format md\|html\|pdf\|docx\|xlsx, title, content Markdown, filename?) → `documents/<sanitized name>.<fmt>` (existing names get `-2`, `-3`); the tool sends the file itself and returns "Document saved to documents/… (<size> KB) and sent to the user." | md/html: bot process (python-markdown: tables, fenced_code, sane_lists, toc + embedded CSS); pdf/docx/xlsx: sandbox via `run_script("render_document.py", …)`, network off, 1g for pdf, timeout 90 s (script deadline 75 s) |
-| WidgetTools (registered, awaited; only while `widgets.available()`: the startup probe found `sendWidget`, or could not tell) | `send_widget` (html or html_file (a workspace file, read `O_NOFOLLOW`), name, caption?, chat_data?, public_data? (JSON text ≤ 1024 bytes each), allow_queries, width/height (0 = auto, clamped to 600), ignore_checks): `widgets.check_html` (≤ 32768 bytes, ≤ 4096 after zlib level 9) and `lint` first (problems: form controls, iframe/media, `<script src>`, `<link>`, http(s) `src` / `url()`, `@import`, fetch/XHR/WebSocket → `Error: the widget was not sent …` unless ignore_checks; notes such as vh units or request() without allow_queries are returned with the result), then `SendWidget` into the turn's chat and topic; records `w<N>` in the registry and saves the HTML as `widgets/<name>-<hex>.html` (none for html_file); returns "Widget w3 \"<name>\" sent (message N; X bytes of HTML, Y of 4096 bytes compressed)."; `update_widget(widget = id, name or message id, chat_data?, public_data?)` → `EditMessageWidgetData` (silent; "" → `"null"`, "not modified" = done, a gone message marks the record `gone`); `list_widgets`; `widget_guide` (the authoring guide: profile, bubble, input, `TelegramWidget`, limits, how state and requests work with this bot, an example). `prompt_notes`: when to offer a widget, read the guide first, state via update_widget (a periodic agent task can refresh a dashboard), `[Widget request]` turns and `<no_update/>` | bot process (one Bot API call; registry and file I/O in to_thread); a 404 from the Bot API server (probe or call) takes the tools out of the list for the process (a call under way returns `UNSUPPORTED_TEXT`) |
+| WidgetTools (registered, awaited; only while `widgets.available()`: the startup probe found `sendWidget`, or could not tell; and only in private chats, `widgets.allowed_in`) | `send_widget` (html or html_file (a workspace file, read `O_NOFOLLOW`), name, caption?, chat_data?, public_data? (JSON text ≤ 1024 bytes each), allow_queries, width/height (0 = auto, clamped to 600), ignore_checks): `widgets.check_html` (≤ 32768 bytes, ≤ 4096 after zlib level 9) and `lint` first (problems: form controls, iframe/media, `<script src>`, `<link>`, http(s) `src` / `url()`, `@import`, fetch/XHR/WebSocket → `Error: the widget was not sent …` unless ignore_checks; notes such as vh units or request() without allow_queries are returned with the result), then `SendWidget` into the turn's chat and topic; records `w<N>` in the registry and saves the HTML as `widgets/<name>-<hex>.html` (none for html_file); returns "Widget w3 \"<name>\" sent (message N; X bytes of HTML, Y of 4096 bytes compressed)."; `update_widget(widget = id, name or message id, chat_data?, public_data?)` → `EditMessageWidgetData` (silent; "" → `"null"`, "not modified" = done, a gone message marks the record `gone`); `list_widgets`; `widget_guide` (the authoring guide: profile, bubble, input, `TelegramWidget`, limits, how state and requests work with this bot, an example). `prompt_notes`: when to offer a widget, read the guide first, state via update_widget (a periodic agent task can refresh a dashboard), `[Widget request]` turns and `<no_update/>` | bot process (one Bot API call; registry and file I/O in to_thread); a 404 from the Bot API server (probe or call) takes the tools out of the list for the process (a call under way returns `UNSUPPORTED_TEXT`) |
 | TaskTools (registered, awaited; only with a background host, never inherited by subagents) | `wait_for_tasks(timeout_seconds 5..600, default 120)`: the unread results of finished tasks at once (as blocks, marked read), "No background tasks are running." at once when none runs and the inbox holds nothing, else `inbox.wait` until something can be drained: a finished task → its result (or "A background task ended with nothing to read …" for a cancel or a result read already), "A new user message arrived; it follows." or the timeout (names the tasks still running); without an inbox it polls the host every second; `get_task_result(task_id)` (a finished task's result as tool-result content, marked read: `host.read`; a running one: "Task t3 (tool) is still running (…). A system message will say when it ends …"; unknown: `Error: no background task …`; pruned or cancelled: `Error: the result of task t3 is no longer available.`); `list_tasks` (id · tool · status running\|done\|failed\|cancelled · duration · "result not read yet" · start · args); `cancel_task(task_id)` (`t3`, `T3` or `3`; "Task t3 was cancelled." or `Error: no running background task …`). Static `<live_turn>` `prompt_notes`: how injected `<user_message sent_during_turn="true" time="…">` blocks look (also a typed answer to `ask_user_choice`), never ignore a message, answer quick questions with `send_user_telegram_message`, do not restart a backgrounded call, the system message when a task ends carries no output (read it with `get_task_result`), say a result will follow when answering while a task runs | bot process; the tasks themselves are the host's (`bot/background.py`) |
 
 Unreachable: all 11 `SystemTools` tools (`install_package`, `run_shell_script` duplicates plus
@@ -1583,6 +1589,7 @@ SearchTools and the embeddings `OpenAI` are per instance; ElevenLabs is per call
 | `TELEGRAM_ALLOWED_ALL_USERS` | bot/auth | `true`/`1`/`yes` (case-insensitive) → everyone not blocked is authorized |
 | `INVITE_LIMIT` | commands | default 3 (`.env.example` says 5) |
 | `TELEGRAM_USE_LOCAL_API`, `TELEGRAM_LOCAL_API_URL` | bot/app | local Bot API server (compose sidecar); default URL `http://localhost:8081` |
+| `WIDGETS_IN_GROUPS` (false) | bot/widgets (read once at import) | offer the widget tools in group chats too; Bot API 10.4 allows widgets in private chats only in production (the test environment allows groups) |
 | `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` | compose only | for the `telegram-bot-api` sidecar |
 | `STREAMING_ENABLED` (true) | bot/config AND agents/main (read independently, both after dotenv; the two defaults must agree, `tests/test_mode.py` checks both in a fresh interpreter) | draft streaming: `send_rich_message_draft` in rich mode (thinking as `<tg-thinking>`), else `send_message_draft`; errors swallowed; `draft_id` = the job id with `can_stop` (Telegram's Stop on the draft); `false` = answers arrive whole |
 | `MCP_SERVERS_FILE` (`data/mcp_servers.json`) | bot/mcp_store (read at call time) | the admin's MCP servers file, offered to every user; may be absent; its tool cache is `<stem>.cache.json` next to it |
@@ -1800,8 +1807,10 @@ name; a new temp dir needs its own `.gitignore` line).
 - The widget tools and their notes are part of the tool list and the static prompt: adding or changing them, and
   their appearing once the Bot API server gains 10.4 (or disappearing after a 404), strips stored thinking once
   (fingerprint change), as for any tool change.
-- aiogram knows nothing of widgets (3.31.0 of 2026-08-26 is the latest release, and its dev-3.x branch was still
-  Bot API 10.3 on 2026-11-01): the three methods are ordinary `TelegramMethod` subclasses (as aiogram's own
+- aiogram knows nothing of widgets (3.31.0 of 2026-08-26 was still the latest release on 2026-11-09, the day Bot
+  API 10.4 came out; its dev-3.x branch was still 10.3): the field names were checked against telegram-bot-api
+  10.4's own serializers (`Client::JsonWidget`, `JsonWidgetQuery`, `process_send_widget_query`,
+  `process_edit_message_widget_data_query`, `process_answer_widget_query_query`); the three methods are ordinary `TelegramMethod` subclasses (as aiogram's own
   methods are; it only serializes them, the server must know them), and `widgets.raw_field` reads `widget_query`
   and `Message.widget` from `model_extra` OR from a declared field, so an aiogram with Bot API 10.4 (which
   `aiogram>=3.31.0` lets a deploy install) keeps working: `tests/test_widgets.py` simulates one. Its native

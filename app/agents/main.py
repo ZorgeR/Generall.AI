@@ -1392,9 +1392,10 @@ class ChainOfThoughtAgent:
             self.document_tools = DocumentTools(user_id, sender)
             self.agent.register_provider(self.document_tools, blocking=True)
             # Telegram widgets (Bot API 10.4): listed only while the Bot API server supports them
-            # (bot.widgets.probe at startup), like the video tools without their credentials.
+            # (bot.widgets.probe at startup), like the video tools without their credentials, and only
+            # in private chats (production allows no others yet: bot.widgets.allowed_in).
             self.widget_tools = None
-            if widgets_available():
+            if widgets_available(user_id):
                 self.widget_tools = WidgetTools(user_id, sender)
                 self.agent.register_provider(self.widget_tools)
             # The persistent sandbox (secure_container.sessions): its facts and status whenever the

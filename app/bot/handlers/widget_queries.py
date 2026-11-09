@@ -7,7 +7,8 @@ warn "unknown update type" (a later aiogram with Bot API 10.4 declares it as a f
 
 Every query is answered at once (the server waits 15 s for ``answerWidgetQuery``): ``ACK`` when the
 request reached the agent, ``{"ok":false,"error":...}`` otherwise (not a widget the agent sent with
-``allow_queries``, a forwarded copy, an unauthorized chat, the action quota). What the agent does
+``allow_queries``, a forwarded copy, an unauthorized chat, the action quota, a TON wallet query: its
+``type.type`` is ``sign_data`` or ``sent_transaction``, only ``data`` is handled). What the agent does
 about it reaches the widget as a change of its state (``update_widget`` → ``chatDataChanged`` /
 ``publicDataChanged``), never in the answer.
 
@@ -185,6 +186,10 @@ async def _route(bot: Any, query: dict, *, copy: bool) -> dict:
     if not auth.is_authorized(user_id):
         logger.warning("Widget query from an unauthorized chat %s", user_id)
         return _error("not authorized")
+    kind = query.get("type")  # Bot API 10.4: {"type": "data" | "sign_data" | "sent_transaction", ...}
+    kind = kind.get("type") if isinstance(kind, dict) else kind
+    if kind not in (None, "data"):
+        return _error("wallet requests are not handled by this bot")
     data = query.get("data")
     if not isinstance(data, str) or not data:
         return _error("empty request")
