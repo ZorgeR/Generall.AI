@@ -322,6 +322,7 @@ async def test_the_turn_sends_every_provider_tool_and_the_capabilities_notes(age
     from agents.profile_tools import ProfileTools
     from agents.user_interactions import UserInteractions
     from agents.vision_tools import VisionTools
+    from agents.widget_tools import WidgetTools
     from bot import mcp_store
 
     monkeypatch.setenv(mcp_store.ENV_ADMIN_FILE, str(tmp_path / "no_admin_servers.json"))
@@ -338,14 +339,38 @@ async def test_the_turn_sends_every_provider_tool_and_the_capabilities_notes(age
         "user_profile_read", "user_profile_add", "user_profile_remove", "user_profile_replace",  # ProfileTools
         "mcp_demo_lookup",  # MCPTools
         "browse_webpage", "create_document",  # WebTools, DocumentTools
+        "send_widget", "update_widget", "list_widgets", "widget_guide",  # WidgetTools
         "set_user_timezone", "schedule_reminder", "ask_user_choice",  # UserInteractions
         "memory_search", "run_subagent",
     }, sorted(names)
     system = "".join(block["text"] for block in request["system"]) if isinstance(request["system"], list) else request["system"]
     assert "<capabilities>" in system and "</capabilities>" in system
-    for provider in (VisionTools, ProfileTools, UserInteractions):
+    for provider in (VisionTools, ProfileTools, UserInteractions, WidgetTools):
         assert str(provider.prompt_notes).strip() in system, provider.__name__
     assert MCPTools("42").prompt_notes.strip() in system
+
+
+async def test_widget_tools_are_not_offered_when_the_bot_api_server_lacks_them(agents_main, monkeypatch):
+    """A Bot API server before 10.4 (the startup probe got a 404): no widget tools and no widget notes, so the
+    agent never offers a widget it cannot send."""
+    from agents.widget_tools import PROMPT_NOTES
+    from bot import widgets
+
+    monkeypatch.setattr(widgets, "_unsupported", "startup probe: Not Found")
+    request = await run_turn(agents_main, monkeypatch, settings("speed"))
+    names = {tool["name"] for tool in request["tools"]}
+    assert not names & {"send_widget", "update_widget", "list_widgets", "widget_guide"}
+    system = "".join(block["text"] for block in request["system"]) if isinstance(request["system"], list) else request["system"]
+    assert PROMPT_NOTES not in system
+
+
+def test_widget_tools_are_not_offered_in_a_group_chat(agents_main):
+    """Bot API 10.4 delivers widgets to private chats only: a group (negative chat id) gets no widget tools."""
+    group = agents_main.ChainOfThoughtAgent(user_id="-1001234", user_settings=settings())
+    private = agents_main.ChainOfThoughtAgent(user_id="42", user_settings=settings())
+    assert group.widget_tools is None and private.widget_tools is not None
+    names = {tool.get("name") for tool in group.agent.get_tools_schema()}
+    assert "send_widget" not in names and "send_widget" in {tool.get("name") for tool in private.agent.get_tools_schema()}
 
 
 # ---- messages sent while the turn starts ------------------------------------------------------------

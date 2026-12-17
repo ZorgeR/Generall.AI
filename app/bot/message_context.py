@@ -153,6 +153,10 @@ def _media_kind(m: Any) -> str:
     if m.contact is not None:
         name = " ".join(p for p in (m.contact.first_name, m.contact.last_name) if p)
         return f"a contact: {name}" if name else "a contact"
+    from bot.widgets import raw_field  # Bot API 10.4: aiogram 3.31 keeps Message.widget in model_extra
+
+    if raw_field(m, "widget") is not None:
+        return "a widget"
     return ""
 
 
@@ -189,7 +193,12 @@ def _rich_text(blocks: list) -> str:
         elif isinstance(block, RichBlockMathematicalExpression):
             lines.append(block.expression)
         else:  # paragraph, heading, pre, footer, quotations: ``text``; media blocks: ``caption``
-            lines.append(_flatten(getattr(block, "text", None)))
+            inner = getattr(block, "blocks", None)  # Bot API 10.5: an expandable quotation holds blocks, not text
+            if isinstance(inner, list):
+                lines.append(_rich_text(inner))
+                lines.append(_flatten(getattr(block, "credit", None)))
+            else:
+                lines.append(_flatten(getattr(block, "text", None)))
             caption = getattr(block, "caption", None)
             if caption is not None and getattr(caption, "text", None) is not None:
                 lines.append(_flatten(caption.text))
