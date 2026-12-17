@@ -104,8 +104,15 @@ GPT_IMAGE_MODEL_FAST = _env("GPT_IMAGE_MODEL_FAST", "gpt-image-2.6-flare")  # fa
 # rolled back to 2.5 without losing GIFs, which only GPT Image 2.6 can make.
 GPT_ANIMATION_MODEL = _env("GPT_ANIMATION_MODEL", "gpt-image-2.6-sunburst")
 GPT_ANIMATION_MODEL_FAST = _env("GPT_ANIMATION_MODEL_FAST", "gpt-image-2.6-flare")
-GEMINI_IMAGE_MODEL_FLASH = _env("GEMINI_IMAGE_MODEL_FLASH", "gemini-3.1-flash-image-preview")
-GEMINI_IMAGE_MODEL_PRO = _env("GEMINI_IMAGE_MODEL_PRO", "gemini-3-pro-image-preview")
+# Nano Banana. The preview ids the bot used before (gemini-3.1-flash-image-preview,
+# gemini-3-pro-image-preview) were shut down on 2026-06-25; Google names Nano Banana 3 as
+# the replacement of the first and the GA gemini-3-pro-image of the second.
+GEMINI_IMAGE_MODEL_FLASH = _env("GEMINI_IMAGE_MODEL_FLASH", "gemini-nano-banana-3")
+GEMINI_IMAGE_MODEL_PRO = _env("GEMINI_IMAGE_MODEL_PRO", "gemini-3-pro-image")
+# split_image_layers / cut_out_objects: layer decomposition, object segmentation and native
+# alpha are Nano Banana 3 only, so these tools have their own id (the story engine can be
+# rolled back without losing them).
+GEMINI_LAYER_MODEL = _env("GEMINI_LAYER_MODEL", "gemini-nano-banana-3")
 
 IMAGE_QUALITIES = ("auto", "low", "medium", "high", "xhigh", "max")
 # "xhigh"/"max" appear in no published SDK type for images (they exist there only as
@@ -169,7 +176,8 @@ IMAGE_BACKENDS: dict[str, ImageBackend] = {
     "auto": ImageBackend("auto", "openai", GPT_IMAGE_MODEL, "sunburst", True, 16, True),
     "best": ImageBackend("best", "openai", GPT_IMAGE_MODEL, "sunburst", True, 16, True),
     "fast": ImageBackend("fast", "openai", GPT_IMAGE_MODEL_FAST, "flare", True, 16, True),
-    "story": ImageBackend("story", "gemini", GEMINI_IMAGE_MODEL_FLASH, "story", False, 3, False, interleaved_text=True),
+    # Nano Banana 3 and 3 Pro Image mix up to 14 reference images.
+    "story": ImageBackend("story", "gemini", GEMINI_IMAGE_MODEL_FLASH, "story", False, 14, False, interleaved_text=True),
 }
 DEFAULT_IMAGE_ENGINE = "auto"
 
@@ -414,25 +422,45 @@ def estimate_cost(model: str, input_tokens: int = 0, output_tokens: int = 0, cac
 # the images API reports no cached share. 2.6 spends more output tokens per image at
 # low (~4x) and medium (~3x) quality; GIFs bill the output tokens of all their frames.
 # SVG output adds the SVG author's tokens (``svg_usage``, priced via MODEL_PRICES when
-# that model is listed). Gemini Flash Image: one input rate for text and images and one
-# output rate, applied to every output token (story prose and thinking included).
-# Models missing here (the Gemini Pro image model) get token counts but no cost.
+# that model is listed). Nano Banana models (Gemini API model pages, December 2026): one
+# input rate for text and images, image output at the third rate, text and thinking output
+# at their own lower rate (IMAGE_TEXT_OUTPUT_PRICES). Models missing here get token counts
+# but no cost.
 IMAGE_TOKEN_PRICES: dict[str, tuple[float, float, float]] = {
     "gpt-image-2.6-sunburst": (5.0, 8.0, 30.0),
     "gpt-image-2.6-flare": (5.0, 8.0, 30.0),
     "gpt-image-2.5-sunburst": (5.0, 8.0, 30.0),
     "gpt-image-2.5-flare": (5.0, 8.0, 30.0),
-    "gemini-3.1-flash-image-preview": (0.5, 0.5, 60.0),
+    "gemini-nano-banana-3": (1.5, 1.5, 30.0),  # 1K image ≈ $0.034, 2K ≈ $0.050, 4K ≈ $0.113
+    "gemini-3.1-flash-image": (0.5, 0.5, 60.0),
+    "gemini-3-pro-image": (2.0, 2.0, 120.0),  # 1K/2K image ≈ $0.134, 4K ≈ $0.24
+}
+# Text and thinking output of the Gemini image models (USD per 1M). A model missing here
+# bills those tokens at its image output rate (the images APIs of OpenAI report none).
+IMAGE_TEXT_OUTPUT_PRICES: dict[str, float] = {
+    "gemini-nano-banana-3": 7.5,
+    "gemini-3.1-flash-image": 3.0,
+    "gemini-3-pro-image": 12.0,
 }
 
 
-def estimate_image_cost(model: str, text_input_tokens: int = 0, image_input_tokens: int = 0, image_output_tokens: int = 0) -> float | None:
+def estimate_image_cost(
+    model: str,
+    text_input_tokens: int = 0,
+    image_input_tokens: int = 0,
+    image_output_tokens: int = 0,
+    text_output_tokens: int = 0,
+) -> float | None:
     """USD estimate for one images API call, or None when the model is not in IMAGE_TOKEN_PRICES."""
     prices = IMAGE_TOKEN_PRICES.get(model)
     if prices is None:
         return None
     text_in, image_in, image_out = prices
-    return (text_input_tokens * text_in + image_input_tokens * image_in + image_output_tokens * image_out) / 1_000_000
+    text_out = IMAGE_TEXT_OUTPUT_PRICES.get(model, image_out)
+    return (
+        text_input_tokens * text_in + image_input_tokens * image_in
+        + image_output_tokens * image_out + text_output_tokens * text_out
+    ) / 1_000_000
 
 
 # Video generation (USD per generated second). Veo 3.1 starts at $0.40/s; higher

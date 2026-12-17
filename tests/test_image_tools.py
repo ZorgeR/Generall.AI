@@ -255,22 +255,25 @@ async def test_missing_and_escaping_inputs_are_refused(workspace, monkeypatch):
 
 
 async def test_too_many_inputs_for_the_engine_is_refused_before_any_call(workspace, monkeypatch):
-    for i in range(4):
+    for i in range(15):
         (workspace / "data" / "7" / "images" / f"p{i}.png").write_bytes(PNG)
     images = FakeImages()
     tools, _ = make_tools(monkeypatch, images)
     result = await tools.execute_tool(
-        "generate_image", {"prompt": "x", "engine": "story", "images": [f"images/p{i}.png" for i in range(4)]}
+        "generate_image", {"prompt": "x", "engine": "story", "images": [f"images/p{i}.png" for i in range(15)]}
     )
-    assert result.startswith("Error:") and "at most 3" in result
+    assert result.startswith("Error:") and "at most 14" in result
     assert not images.edit_calls
 
 
 # ---- schema and dispatch -----------------------------------------------------
-def test_schema_is_four_tools_and_advertises_the_preference(workspace):
+def test_schema_lists_the_image_tools_and_advertises_the_preference(workspace):
     tools = ImageTools("7", FakeSender(), {"engine": "fast", "quality": "low"})
     names = [t["name"] for t in tools.tools_schema]
-    assert names == ["generate_image", "generate_animation", "edit_animation", "generate_story_images"]
+    assert names == [
+        "generate_image", "generate_animation", "edit_animation", "generate_story_images",
+        "split_image_layers", "cut_out_objects",
+    ]
     schema = tools.tools_schema[0]
     assert schema["input_schema"]["required"] == ["prompt"]
     assert set(schema["input_schema"]["properties"]) == {
@@ -437,6 +440,7 @@ async def test_gemini_usage_and_cost_reach_the_turn_trace(workspace, monkeypatch
         candidates=[SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=PNG, mime_type="image/png"), text=None)]))],
         usage_metadata=SimpleNamespace(prompt_token_count=1_000_000, candidates_token_count=900_000, thoughts_token_count=100_000),
     )
+    # no per-modality details: every candidate token is priced as image output, thinking as text
     calls = []
 
     def generate_content(**kw):
@@ -451,7 +455,8 @@ async def test_gemini_usage_and_cost_reach_the_turn_trace(workspace, monkeypatch
     bucket = tools.trace.usage_by_model[models.GEMINI_IMAGE_MODEL_FLASH]
     assert len(calls) == 2 and bucket["api_calls"] == 2
     assert bucket["input_tokens"] == 2_000_000 and bucket["output_tokens"] == 2_000_000  # thinking counted as output
-    assert abs(tools.trace.model_cost(models.GEMINI_IMAGE_MODEL_FLASH) - 2 * (0.5 + 60.0)) < 1e-9
+    # Nano Banana 3: $1.50 input, $30 image output, $7.50 text and thinking output per 1M
+    assert abs(tools.trace.model_cost(models.GEMINI_IMAGE_MODEL_FLASH) - 2 * (1.5 + 0.9 * 30.0 + 0.1 * 7.5)) < 1e-9
 
 
 # ---- GPT Image 2.6: capabilities, SVG, complexity, knobs, sizes, markup -------

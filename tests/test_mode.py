@@ -340,6 +340,7 @@ async def test_the_turn_sends_every_provider_tool_and_the_capabilities_notes(age
         "mcp_demo_lookup",  # MCPTools
         "browse_webpage", "create_document",  # WebTools, DocumentTools
         "send_widget", "update_widget", "list_widgets", "widget_guide",  # WidgetTools
+        "split_image_layers", "cut_out_objects",  # ImageTools on Nano Banana 3
         "set_user_timezone", "schedule_reminder", "ask_user_choice",  # UserInteractions
         "memory_search", "run_subagent",
     }, sorted(names)

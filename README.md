@@ -39,7 +39,10 @@ GALL.AI (General AI) is a sophisticated multimodal agent system with telegram bo
   when they finish
 - **🎨 Image Generation**: Create new images based on text descriptions or modifications of existing images
   - **🔄 Generate with gpt-image**: Create single images and variants with OpenAI's gpt-image models (`best` / `fast` engines)
-  - **✨ Multimodal Generation with Gemini**: Generate stories with matching images using Google's Gemini image models (`story` engine)
+  - **✨ Multimodal Generation with Gemini**: Generate stories with matching images using Google's Nano Banana 3 (`story` engine)
+  - **🧅 Layers and cut-outs**: split a picture into separate layers (the background with the hidden parts filled in,
+    then each element on its own transparent PNG at its original place), or cut objects out onto transparency
+    (Nano Banana 3)
   - **🖌️ Image-to-Image Transformation**: Edit one picture or compose several into one, including photos you sent earlier;
     mark the exact spot to change, or draw on a copy of the photo and the edit follows your drawing
   - **🎞️ Animated GIFs**: short looping animations from a description or from your photo (GPT Image 2.6), playing
@@ -505,11 +508,21 @@ frame through the image model, turns a video into a GIF or a GIF into an MP4. GI
 preview to be enabled for your OpenAI API account.
 
 #### ✨ Multimodal Generation with Gemini
-Create rich stories with matching images using Google's advanced Gemini model:
+Create rich stories with matching images using Google's Nano Banana 3 (`gemini-nano-banana-3`; Gemini 3 Pro
+Image for the highest quality):
 - Generate text and images simultaneously within a single cohesive experience
 - Create multiple images that match the narrative flow
 - Support for various artistic styles (3D digital art, photorealistic, cartoon, anime, etc.)
 - Perfect for storytelling, educational content, and creative projects
+
+#### 🧅 Layers and Cut-outs (Nano Banana 3)
+- `split_image_layers`: 3-6 full-canvas layers. Layer 0 is the background with everything in front removed and the
+  hidden parts filled in; every further layer is one element (a person, an object, the title text) alone on a
+  transparent PNG at its exact position, so stacking them rebuilds the picture. Move, recolor or remove one element,
+  swap the background, take the text out of a poster
+- `cut_out_objects`: one transparent PNG per object (stickers, product shots, a person to put elsewhere), centred or
+  in its original place; mark which one you mean when similar objects could be confused
+- Each layer or cut-out arrives as a file, with a preview sheet on a checkerboard
 
 #### 🖌️ Image-to-Image Transformation
 Transform and edit existing images with AI:
@@ -690,8 +703,9 @@ parentheses; see the commented block in `.env.example`):
 - `WHISPER_MODEL` (`whisper-1`), `EMBEDDING_MODEL` (`text-embedding-3-small`, with
   `EMBEDDING_DIMENSION` `1536`; changing the model rebuilds every user's index in the background),
   `TTS_MODEL` (`eleven_multilingual_v2`).
-- `GPT_IMAGE_MODEL`, `GPT_IMAGE_MODEL_FAST`, `GEMINI_IMAGE_MODEL_FLASH`, `GEMINI_IMAGE_MODEL_PRO`,
-  `VEO_MODEL`, `PERPLEXITY_MODEL`: image, video and deep-research models.
+- `GPT_IMAGE_MODEL`, `GPT_IMAGE_MODEL_FAST`, `GEMINI_IMAGE_MODEL_FLASH` (`gemini-nano-banana-3`),
+  `GEMINI_IMAGE_MODEL_PRO` (`gemini-3-pro-image`), `GEMINI_LAYER_MODEL` (`gemini-nano-banana-3`: layers and
+  cut-outs), `VEO_MODEL`, `PERPLEXITY_MODEL`: image, video and deep-research models.
 
 ### ⚙️ Concurrency
 

@@ -13,6 +13,11 @@ GIF has frames, timing and its own size budget, and it is delivered as a Telegra
 animation that plays in the chat. ``edit_animation`` changes how a GIF plays locally
 (agents/animation.py) and only calls the model to redraw one frame.
 
+``split_image_layers`` and ``cut_out_objects`` are Nano Banana 3's alpha features (layer
+decomposition and object segmentation, ``models.GEMINI_LAYER_MODEL``): they take one
+picture and return several full-canvas images, most of them transparent PNGs, so their
+output is checked (transparency, where the content sits) and previewed on one sheet.
+
 Every produced image is delivered to the chat exactly once, as a document (a GIF as an
 animation), with a caption carrying the parameters it was made with. The result string
 then reports the resolved settings and the saved paths, so the transcript records how a
@@ -52,6 +57,7 @@ from google.genai import types
 from agents import animation as anim
 from models import (
     DEFAULT_IMAGE_ENGINE,
+    GEMINI_LAYER_MODEL,
     GIF_FRAME_MS_DEFAULT,
     GIF_FRAMES_DEFAULT,
     GIF_FRAMES_MAX,
@@ -107,6 +113,22 @@ GIF_SIZE_FALLBACK = "auto"
 MARKUP_COLOR = (255, 0, 0, 255)
 MARKUP_DIFF_THRESHOLD = 60
 
+# Nano Banana 3 (split_image_layers / cut_out_objects). From the Gemini API image guide:
+# 3-6 layers per decomposition (layer 0 = the inpainted background), 1K-8K output (8K
+# costs ~7x a 2K image and is not offered), the four extra ratios, thinking levels, and
+# "configure a client timeout of 300 seconds or higher" for layer splits.
+NB3_ASPECT_RATIOS = tuple(IMAGE_ASPECT_RATIOS) + ("1:4", "4:1", "1:8", "8:1")
+LAYER_SIZES = ("1K", "2K", "4K")
+LAYERS_MIN, LAYERS_MAX, LAYERS_DEFAULT = 3, 6, 4
+CUTOUT_MAX_OBJECTS = 6
+CUTOUT_PLACEMENTS = ("centered", "original")
+THINKING_LEVELS = ("minimal", "medium", "high")
+LAYER_TIMEOUT_MS = 600_000
+# "Treat alpha < 16 as empty": empty areas can hold trace pixels with alpha 1-5.
+ALPHA_EMPTY = 16
+SHEET_TILE = 320
+MAX_ELEMENT_CHARS = 200
+
 
 def _env_int(name: str, default: int) -> int:
     try:
@@ -125,7 +147,197 @@ def openai_client():
 
 @lru_cache(maxsize=1)
 def genai_client():
-    return genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
+    """The Gemini API client of the image tools, always on ``v1beta``.
+
+    Nano Banana 3's ``imageConfig.background`` / ``task`` and ``Part.imageMetadata`` exist on
+    v1beta only, and google-genai 3.x defaults the Gemini API to v1 (1.x used v1beta).
+    """
+    return genai.Client(api_key=os.getenv("GOOGLE_API_KEY"), http_options=types.HttpOptions(api_version="v1beta"))
+
+
+def response_parts(response) -> list:
+    """The parts of a Gemini response's first candidate, minus the model's thoughts.
+
+    Thinking image models can return interim "thought images" (and thought summaries);
+    they are drafts, never results.
+    """
+    candidates = list(getattr(response, "candidates", None) or [])
+    if not candidates:
+        return []
+    content = getattr(candidates[0], "content", None)
+    return [part for part in list(getattr(content, "parts", None) or []) if not getattr(part, "thought", False)]
+
+
+def inline_image(part) -> bytes | None:
+    blob = getattr(part, "inline_data", None)
+    data = getattr(blob, "data", None) if blob is not None else None
+    return data or None
+
+
+def no_image_reason(response) -> str:
+    """Why a Gemini response carried no image: a block, a finish reason, or the model's words."""
+    feedback = getattr(response, "prompt_feedback", None)
+    blocked = getattr(feedback, "block_reason", None) if feedback is not None else None
+    if blocked:
+        return f"the request was blocked ({getattr(blocked, 'value', blocked)})"
+    candidates = list(getattr(response, "candidates", None) or [])
+    if not candidates:
+        return "the model returned nothing"
+    reason = getattr(candidates[0], "finish_reason", None)
+    reason = str(getattr(reason, "value", reason) or "")
+    said = " ".join((getattr(p, "text", None) or "").strip() for p in response_parts(response)).strip()
+    if reason and reason.upper() not in ("STOP", "FINISH_REASON_UNSPECIFIED"):
+        return f"the model stopped ({reason})" + (f": {said[:300]}" if said else "")
+    return f"the model answered in text: {said[:300]}" if said else "the model returned no image"
+
+
+def describe_alpha(path: Path) -> Dict[str, Any]:
+    """Size, transparency and where the visible content sits (fractions of the canvas)."""
+    with PIL.Image.open(path) as img:
+        img.load()
+        width, height = img.size
+        info: Dict[str, Any] = {"size": (width, height), "format": (img.format or path.suffix.lstrip(".")).upper()}
+        if not _has_transparency(img):
+            info.update(transparent=False, coverage=1.0, box=(0.0, 0.0, 1.0, 1.0))
+            return info
+        alpha = img.convert("RGBA").getchannel("A")
+    visible = alpha.point(lambda v: 255 if v >= ALPHA_EMPTY else 0)
+    box = visible.getbbox()
+    covered = visible.histogram()[255] / float(width * height)
+    info.update(
+        transparent=True,
+        coverage=covered,
+        box=None if box is None else (box[0] / width, box[1] / height, box[2] / width, box[3] / height),
+    )
+    return info
+
+
+def _checkerboard(size: tuple[int, int], cell: int = 12) -> PIL.Image.Image:
+    board = PIL.Image.new("RGBA", size, (255, 255, 255, 255))
+    draw = PIL.ImageDraw.Draw(board)
+    for y in range(0, size[1], cell):
+        for x in range((y // cell) % 2 * cell, size[0], cell * 2):
+            draw.rectangle((x, y, x + cell - 1, y + cell - 1), fill=(204, 204, 204, 255))
+    return board
+
+
+def layer_sheet(paths: List[Path], labels: List[str], out: Path, *, stacked: bool) -> Path:
+    """One preview: every image on a checkerboard (transparency shows), numbered, plus all stacked.
+
+    Claude cannot see transparency in a PNG (it reads as black or white), so this sheet is
+    how the agent checks what each layer or cut-out holds.
+    """
+    resampling = getattr(PIL.Image, "Resampling", PIL.Image)
+    opened = []
+    for path in paths:
+        with PIL.Image.open(path) as img:
+            opened.append(img.convert("RGBA"))
+    tiles = list(zip(opened, labels))
+    if stacked and opened:
+        canvas = opened[0].copy()
+        for layer in opened[1:]:
+            if layer.size != canvas.size:
+                layer = layer.resize(canvas.size, resampling.LANCZOS)
+            canvas.alpha_composite(layer)
+        tiles.append((canvas, "all stacked"))
+    columns = min(4, max(1, len(tiles)))
+    rows = math.ceil(len(tiles) / columns)
+    label_height = 22
+    sheet = PIL.Image.new("RGB", (columns * SHEET_TILE, rows * (SHEET_TILE + label_height)), (255, 255, 255))
+    draw = PIL.ImageDraw.Draw(sheet)
+    for index, (image, label) in enumerate(tiles):
+        thumb = image.copy()
+        thumb.thumbnail((SHEET_TILE - 8, SHEET_TILE - 8), resampling.LANCZOS)
+        tile = _checkerboard(thumb.size)
+        tile.alpha_composite(thumb)
+        left = (index % columns) * SHEET_TILE + (SHEET_TILE - thumb.width) // 2
+        top = (index // columns) * (SHEET_TILE + label_height)
+        sheet.paste(tile.convert("RGB"), (left, top + label_height + (SHEET_TILE - thumb.height) // 2))
+        draw.text(((index % columns) * SHEET_TILE + 6, top + 4), label[:44], fill=(0, 0, 0))
+    sheet.save(out, format="PNG", optimize=True)
+    return out
+
+
+INPUT_MIME_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp", "gif": "image/gif"}
+
+
+def _numbered(items: List[str], start: int = 1) -> str:
+    """'(1) a, (2) b, and (3) c' — the listing style of the Gemini API guide's prompts."""
+    entries = [f"({index}) {item}" for index, item in enumerate(items, start=start)]
+    if len(entries) <= 2:
+        return " and ".join(entries)
+    return ", ".join(entries[:-1]) + ", and " + entries[-1]
+
+
+def layer_prompt(elements: List[str], count: int) -> str:
+    """The layer decomposition request, worded after the guide's example (exact registration)."""
+    head = (
+        f"Decompose this image into {count} separate full-canvas registered layers, keeping every element at its "
+        "EXACT original pixel coordinates and scale (do not re-center, enlarge, or crop any layer): "
+    )
+    background = "the clean, fully inpainted background with all foreground subjects and text removed"
+    if elements:
+        placed = [f"{e} isolated at the exact original position and size on a transparent background" for e in elements]
+        return head + _numbered([background, *placed]) + "."
+    return (
+        head + f"(1) {background}, and (2) to ({count}) the main foreground subjects, props and text groups from "
+        "back to front, one per layer, each isolated at its exact original position and size on a transparent background."
+    )
+
+
+def cutout_prompt(objects: List[str], placement: str, marked: bool) -> str:
+    """The object segmentation request: one transparent cut-out per object, in order."""
+    many = len(objects) > 1
+    if placement == "original":
+        keep = ("Keep each object" if many else "Keep the object") + " at its original canvas position, scale, lighting and edge detail."
+    else:
+        keep = ("Center each object on its own canvas" if many else "Center the isolated object on the canvas") + (
+            " with even transparent margins and preserve all fine details."
+        )
+    if marked:
+        lead = (
+            "Image 1 is the clean original photo. Image 2 is the same photo with red outlines around "
+            + ("the objects" if many else "one specific object") + " to extract; use it only to find them. "
+        )
+        body = (
+            f"Extract {len(objects)} separate transparent cutouts from Image 1, returning one image per object in order: "
+            f"{_numbered(objects)}, each marked by a red outline in Image 2."
+            if many else f"Extract ONLY {objects[0]}, marked by the red outline, from Image 1 onto a transparent background."
+        )
+        return f"{lead}{body} {keep} Do not include the red outlines or any neighbouring objects."
+    body = (
+        f"Extract {len(objects)} separate transparent cutouts from this image, returning one image per object in order: "
+        f"{_numbered(objects)}."
+        if many else f"Segment and extract only {objects[0]} onto a transparent background."
+    )
+    return f"{body} {keep} Remove all other objects, shadows on surfaces, and the background."
+
+
+def alpha_summary(info: Dict[str, Any]) -> str:
+    width, height = info["size"]
+    kind = f"{info['format']} {width}x{height}"
+    if not info["transparent"]:
+        return f"opaque {kind}"
+    if info["box"] is None:
+        return f"transparent {kind}, EMPTY: nothing visible"
+    x0, y0, x1, y1 = info["box"]
+    return (
+        f"transparent {kind}, content covers {info['coverage']:.0%} of the canvas "
+        f"at x {x0:.0%}-{x1:.0%}, y {y0:.0%}-{y1:.0%}"
+    )
+
+
+def nano_banana_hint(error: BaseException) -> str:
+    """A pointer for the failures of a Nano Banana 3 feature call that have a known cause."""
+    text = str(error)
+    lowered = text.lower()
+    if "extra" in lowered and ("background" in lowered or "task" in lowered or "image_metadata" in lowered):
+        return " (the installed google-genai is too old for Nano Banana 3's options: it needs google-genai>=3.8.0)"
+    if "404" in text or "not_found" in lowered or "not found" in lowered:
+        return f" ({GEMINI_LAYER_MODEL} is not available to this API key; the GEMINI_LAYER_MODEL variable sets the model)"
+    if "timed out" in lowered or "timeout" in lowered or "deadline" in lowered:
+        return " (the request timed out: try a smaller size or thinking 'medium')"
+    return ""
 
 
 def extension_for(data: bytes, fallback: str = "png") -> str:
@@ -361,7 +573,9 @@ class ImageTools:
                     "For a precise edit, point at the area with `regions` (look at the image first) or pass the user's "
                     "`markup` picture, and say in the prompt what the marks mean: change the marked area (\"replace the "
                     "circled cup with a glass\"), or keep it exactly while changing the rest (\"keep the circled face as "
-                    "it is, change the background\"). For animated GIFs use generate_animation."
+                    "it is, change the background\"). For animated GIFs use generate_animation. To split a picture "
+                    "into layers or cut objects out onto a transparent background use split_image_layers or "
+                    "cut_out_objects."
                 ),
                 "input_schema": {
                     "type": "object",
@@ -507,6 +721,102 @@ class ImageTools:
                     "required": ["prompt"],
                 },
             },
+            {
+                "name": "split_image_layers",
+                "description": (
+                    "Split a picture into 3-6 separate full-canvas layers. Layer 0 is the background with everything "
+                    "in front of it removed and the hidden parts filled in; every further layer is one element (a "
+                    "person, an object, a prop, the title text) alone on a transparent PNG, at its exact original "
+                    "position and size, so stacking the layers in order rebuilds the picture. For: moving, editing, "
+                    "recoloring or removing one element, swapping the background, parallax, getting the text or logo "
+                    "out of a poster, layered assets.\n"
+                    "Look at the picture first and name the elements to separate, back to front: named layers come out "
+                    "far cleaner than a bare 'split it'. Each layer is sent to the user as a file. The result lists "
+                    "the layer files and a preview sheet of all layers on a checkerboard; look at the sheet with "
+                    "view_image before you describe what came out. Takes one to several minutes. To get only some "
+                    "objects onto transparency, without the background layer, use cut_out_objects."
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "image": {"type": "string", "description": "The picture in the user's workspace, e.g. 'images/photo.jpg'."},
+                        "elements": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                f"The foreground elements, one layer each, back to front (at most {LAYERS_MAX - 1}), "
+                                "described so they cannot be confused: 'the red torii gate', 'the cat and the stone "
+                                "lantern', \"the 'KYOTO' title lettering\". The background layer is always added."
+                            ),
+                        },
+                        "layers": {
+                            "type": "integer",
+                            "description": (
+                                f"How many layers in all ({LAYERS_MIN}-{LAYERS_MAX}, default {LAYERS_DEFAULT}) when "
+                                "`elements` is not given; ignored when it is."
+                            ),
+                        },
+                        "size": {"type": "string", "enum": list(LAYER_SIZES), "description": "Resolution of the layers (default 2K)."},
+                        "thinking": {
+                            "type": "string",
+                            "enum": list(THINKING_LEVELS),
+                            "description": "Planning effort: 'high' (default) keeps the layers registered on dense pictures; 'medium' is faster for simple ones.",
+                        },
+                    },
+                    "required": ["image"],
+                },
+            },
+            {
+                "name": "cut_out_objects",
+                "description": (
+                    "Cut objects out of a picture onto a transparent background: one transparent PNG per object, "
+                    "with clean edges on hair, fur, leaves and glass. For stickers, product shots, icons, removing a "
+                    "background, or taking a person or thing out of a photo to use elsewhere.\n"
+                    "placement 'centered' (default) gives a standalone cut-out centred with even margins; 'original' "
+                    "keeps each object at its exact position and size on the full canvas, to put it back or composite "
+                    "it later. When similar objects could be confused (a shelf of bottles, a group photo), also pass "
+                    "`regions` marking the one(s) you mean: the bot draws red outlines on a copy that the model uses "
+                    "only to find them. Each cut-out is sent to the user as a PNG file; the result lists the files and "
+                    "a preview sheet on a checkerboard to check with view_image. For all elements of a picture as "
+                    "registered layers plus the background, use split_image_layers."
+                ),
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "image": {"type": "string", "description": "The picture in the user's workspace, e.g. 'images/photo.jpg'."},
+                        "objects": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                f"What to cut out, one entry per output image (1-{CUTOUT_MAX_OBJECTS}), described "
+                                "precisely: 'the red espresso machine', 'the woman in the yellow coat'."
+                            ),
+                        },
+                        "placement": {
+                            "type": "string",
+                            "enum": list(CUTOUT_PLACEMENTS),
+                            "description": "centered (default): standalone cut-out; original: same position and scale on the full canvas.",
+                        },
+                        "regions": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    **{k: {"type": "number"} for k in ("x", "y", "width", "height")},
+                                    "shape": {"type": "string", "enum": list(REGION_SHAPES), "description": "box (default) or circle"},
+                                },
+                                "required": ["x", "y", "width", "height"],
+                            },
+                            "description": (
+                                "Optional: where the objects are, as fractions 0-1 of the picture (x, y = top-left corner), "
+                                "one mark per object in the same order. Only to tell apart similar objects."
+                            ),
+                        },
+                        "size": {"type": "string", "enum": list(LAYER_SIZES), "description": "Resolution of the cut-outs (default 2K)."},
+                    },
+                    "required": ["image", "objects"],
+                },
+            },
         ]
 
     # ---- dispatch --------------------------------------------------------
@@ -520,6 +830,8 @@ class ImageTools:
         "path", "speed", "frame_duration_ms", "reverse", "boomerang", "frames", "loop",
         "edit_frame", "edit_prompt", "output", "caption",
     )
+    _LAYER_KEYS = ("image", "elements", "layers", "size", "thinking")
+    _CUTOUT_KEYS = ("image", "objects", "placement", "regions", "size")
 
     async def execute_tool(self, tool_name: str, tool_args: Dict[str, Any]) -> str:
         args = tool_args if isinstance(tool_args, dict) else {}
@@ -531,6 +843,10 @@ class ImageTools:
             return await self._generate_animation(**{k: v for k, v in args.items() if k in self._ANIMATION_KEYS})
         if tool_name == "edit_animation":
             return await self._edit_animation(**{k: v for k, v in args.items() if k in self._EDIT_ANIMATION_KEYS})
+        if tool_name == "split_image_layers":
+            return await self._split_image_layers(**{k: v for k, v in args.items() if k in self._LAYER_KEYS})
+        if tool_name == "cut_out_objects":
+            return await self._cut_out_objects(**{k: v for k, v in args.items() if k in self._CUTOUT_KEYS})
         return f"Unknown tool: {tool_name}"
 
     # ---- workspace helpers ----------------------------------------------
@@ -942,18 +1258,30 @@ class ImageTools:
     def _record_gemini_usage(self, model: str, response) -> None:
         """Add one Gemini call's tokens and estimated cost to the turn's trace (never raises).
 
-        Thinking tokens are billed as output, so they are counted with the candidates.
+        Thinking tokens are billed as output, so they are counted with the candidates. Image
+        output and text/thinking output have different rates: the candidates' per-modality
+        details split them; without details every candidate token is priced as image.
         """
         usage = getattr(response, "usage_metadata", None)
         if usage is None or self.trace is None:
             return
         try:
             input_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
-            output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0) + int(getattr(usage, "thoughts_token_count", 0) or 0)
+            candidates = int(getattr(usage, "candidates_token_count", 0) or 0)
+            thoughts = int(getattr(usage, "thoughts_token_count", 0) or 0)
+            details = list(getattr(usage, "candidates_tokens_details", None) or [])
+            if details:
+                image_out = sum(
+                    int(getattr(d, "token_count", 0) or 0) for d in details
+                    if str(getattr(getattr(d, "modality", ""), "value", getattr(d, "modality", ""))).upper() == "IMAGE"
+                )
+                text_out = max(0, candidates - image_out)
+            else:
+                image_out, text_out = candidates, 0
             self.trace.add_usage(
-                {"input_tokens": input_tokens, "output_tokens": output_tokens},
+                {"input_tokens": input_tokens, "output_tokens": candidates + thoughts},
                 model=model,
-                cost_usd=estimate_image_cost(model, input_tokens, 0, output_tokens),
+                cost_usd=estimate_image_cost(model, input_tokens, 0, image_out, text_out + thoughts),
             )
         except Exception as e:  # noqa: BLE001
             logger.warning("Could not record image usage for %s: %s", model, e)
@@ -971,31 +1299,33 @@ class ImageTools:
                 prepared = await asyncio.to_thread(self._prepare_input, path, temp_paths)
                 opened.append(await asyncio.to_thread(PIL.Image.open, prepared))
             contents = [*opened, prompt] if opened else [prompt]
+            reasons: List[str] = []
             for index in range(1, variants + 1):
                 response = await asyncio.to_thread(
                     genai_client().models.generate_content, model=backend.model, contents=contents, config=config
                 )
                 self._record_gemini_usage(backend.model, response)
-                saved.extend(await self._collect_parts(
+                delivered = await self._collect_parts(
                     response, backend=backend, fmt=fmt,
                     caption=self._caption(caption, backend, quality, size, index, variants),
-                ))
+                )
+                if not delivered:
+                    reasons.append(no_image_reason(response))
+                saved.extend(delivered)
         finally:
             for image in opened:
                 image.close()
-        return saved, ""
+        note = f"{len(reasons)} call(s) returned no image: {'; '.join(dict.fromkeys(reasons))}." if reasons else ""
+        return saved, note
 
     async def _collect_parts(self, response, *, backend, fmt, caption, send_text: bool = False) -> List[Path]:
-        """Deliver the images (and optionally the prose) of one Gemini response."""
-        candidates = list(getattr(response, "candidates", None) or [])
-        if not candidates:
-            return []
+        """Deliver the images (and optionally the prose) of one Gemini response, thoughts left out."""
         saved: List[Path] = []
-        for part in list(getattr(candidates[0].content, "parts", None) or []):
-            fields = getattr(part, "model_fields_set", ())
-            if "inline_data" in fields and getattr(part.inline_data, "data", None):
-                saved.append(await self._deliver(part.inline_data.data, prefix=backend.prefix, fmt=fmt, caption=caption))
-            elif send_text and "text" in fields and (part.text or "").strip():
+        for part in response_parts(response):
+            data = inline_image(part)
+            if data:
+                saved.append(await self._deliver(data, prefix=backend.prefix, fmt=fmt, caption=caption))
+            elif send_text and (getattr(part, "text", None) or "").strip():
                 await self.sender.send_markdown(part.text)
         return saved
 
@@ -1025,6 +1355,215 @@ class ImageTools:
             size=DEFAULT_SIZE, seconds=time.monotonic() - started,
             note="The story text and its illustrations were sent to the user as they were produced.",
         )
+
+    # ---- layers and cut-outs (Nano Banana 3) --------------------------------
+    @staticmethod
+    def _descriptions(values, limit: int, what: str) -> List[str]:
+        """Clean, non-empty one-line descriptions, at most ``limit`` (ValueError otherwise)."""
+        if values in (None, "", []):
+            return []
+        if isinstance(values, str):
+            values = [values]
+        if not isinstance(values, (list, tuple)):
+            raise ValueError(f"{what} must be a list of short descriptions")
+        names = [" ".join(str(v).split())[:MAX_ELEMENT_CHARS] for v in values if str(v).strip()]
+        if len(names) > limit:
+            raise ValueError(f"at most {limit} {what} can be given, {len(names)} were")
+        return names
+
+    async def _input_part(self, path: Path, temp_paths: List[Path]) -> types.Part:
+        """The picture as an inline part, converted or downscaled only when it has to be."""
+        prepared = await asyncio.to_thread(self._prepare_input, path, temp_paths)
+        data = await asyncio.to_thread(prepared.read_bytes)
+        return types.Part.from_bytes(data=data, mime_type=INPUT_MIME_TYPES.get(extension_for(data, "jpg"), "image/jpeg"))
+
+    def _marked_copy(self, path: Path, boxes: List[tuple], temp_paths: List[Path]) -> Path:
+        """A copy of the picture (as displayed) with the regions outlined in red, for the model to find them."""
+        overlay = self._build_markup(path, None, boxes, temp_paths)
+        with PIL.Image.open(path) as img:
+            base = PIL.ImageOps.exif_transpose(img).convert("RGBA")
+        with PIL.Image.open(overlay) as marks:
+            base.alpha_composite(marks.convert("RGBA"))
+        out = self.images_path / f"marked_input_{uuid.uuid4().hex[:8]}.jpg"
+        temp_paths.append(out)
+        base.convert("RGB").save(out, format="JPEG", quality=92)
+        return out
+
+    async def _nano_banana(self, contents: list, config) -> Any:
+        response = await asyncio.to_thread(
+            genai_client().models.generate_content, model=GEMINI_LAYER_MODEL, contents=contents, config=config
+        )
+        self._record_gemini_usage(GEMINI_LAYER_MODEL, response)
+        return response
+
+    async def _save_pieces(self, images: List[bytes], stem: str, start: int) -> List[Path]:
+        paths = []
+        for index, data in enumerate(images, start=start):
+            path = self.images_path / f"{stem}_{index}.{extension_for(data, 'png')}"
+            await asyncio.to_thread(path.write_bytes, data)
+            paths.append(path)
+        return paths
+
+    def _piece_caption(self, title: str, size: str) -> str:
+        return f"{title}\n{GEMINI_LAYER_MODEL} · {size}" if self.show_metadata else title
+
+    async def _sheet(self, paths: List[Path], labels: List[str], stem: str, *, stacked: bool) -> Path | None:
+        try:
+            return await asyncio.to_thread(layer_sheet, paths, labels, self.images_path / f"{stem}_sheet.png", stacked=stacked)
+        except Exception as e:  # noqa: BLE001 - the pieces are delivered without a preview
+            logger.warning("Could not draw the preview sheet %s: %s", stem, e)
+            return None
+
+    def _sheet_line(self, sheet: Path | None) -> str:
+        if sheet is None:
+            return "No preview sheet could be drawn; view the files one by one."
+        return (
+            f"Preview of every piece on a checkerboard: {self._rel(sheet)}. Look at it with view_image before you "
+            "describe the result (a transparent PNG viewed on its own shows its transparency as a flat colour)."
+        )
+
+    async def _split_image_layers(self, image=None, elements=None, layers=None, size=None, thinking=None) -> str:
+        if not str(image or "").strip():
+            return "Error: 'image' is required: the picture to split, e.g. 'images/photo.jpg'."
+        path = self._resolve_input(str(image))
+        if path is None:
+            return f"Error: '{image}' is not an image in your workspace. List the files first if you are unsure of the name."
+        try:
+            names = self._descriptions(elements, LAYERS_MAX - 1, "elements")
+        except ValueError as e:
+            return f"Error: {e}."
+        count = len(names) + 1 if names else _clamp_int(layers, LAYERS_MIN, LAYERS_MAX, LAYERS_DEFAULT)
+        size = _one_of(size, LAYER_SIZES, DEFAULT_SIZE)
+        thinking = _one_of(thinking, THINKING_LEVELS, "high")
+        ratio = await asyncio.to_thread(_closest_ratio, path, NB3_ASPECT_RATIOS)
+        config = types.GenerateContentConfig(
+            response_modalities=["TEXT", "IMAGE"],
+            thinking_config=types.ThinkingConfig(thinking_level=thinking.upper()),
+            # AUTO: layer 0 stays opaque, the elements come back as transparent PNGs.
+            image_config=types.ImageConfig(background="AUTO", aspect_ratio=ratio, image_size=size),
+            http_options=types.HttpOptions(timeout=LAYER_TIMEOUT_MS),
+        )
+        started = time.monotonic()
+        temp_paths: List[Path] = []
+        try:
+            picture = await self._input_part(path, temp_paths)
+            response = await self._nano_banana([picture, layer_prompt(names, count)], config)
+        except Exception as e:  # noqa: BLE001 - one failed call must not end the turn
+            logger.exception("Layer split failed (%s): %s", GEMINI_LAYER_MODEL, e)
+            return f"Error: could not split the picture with {GEMINI_LAYER_MODEL}: {e}{nano_banana_hint(e)}"
+        finally:
+            self._cleanup(temp_paths)
+
+        images = [data for data in (inline_image(p) for p in response_parts(response)) if data]
+        if not images:
+            return f"No layers came back from {GEMINI_LAYER_MODEL}: {no_image_reason(response)}."
+        stem = f"layers_{uuid.uuid4().hex[:8]}"
+        paths = await self._save_pieces(images, stem, start=0)
+        labels = ["background"] + (
+            names if names and len(paths) == count else [f"element {i}" for i in range(1, len(paths))]
+        )
+        infos = await asyncio.to_thread(lambda: [describe_alpha(p) for p in paths])
+        sheet = await self._sheet(paths, [f"{i}: {label}" for i, label in enumerate(labels)], stem, stacked=True)
+        for index, (piece, label) in enumerate(zip(paths, labels)):
+            await self.sender.send_document(str(piece), caption=self._piece_caption(f"Layer {index} · {label}", size))
+
+        notes: List[str] = []
+        if len(paths) != count:
+            notes.append(f"{count} layers were asked for and {len(paths)} came back, so the layers are not named.")
+        base_size = infos[0]["size"]
+        for index, info in enumerate(infos[1:], start=1):
+            if not info["transparent"]:
+                notes.append(f"Layer {index} came back without transparency.")
+            elif info["box"] is None:
+                notes.append(f"Layer {index} is empty.")
+            if info["size"] != base_size:
+                notes.append(f"Layer {index} is {info['size'][0]}x{info['size'][1]}, not the background's size.")
+        lines = [
+            f"Split {self._rel(path)} into {len(paths)} layers with {GEMINI_LAYER_MODEL} ({size}, {ratio}, thinking "
+            f"{thinking}) in {time.monotonic() - started:.0f}s; each layer was sent to the user as a file."
+        ]
+        lines += [
+            f"- Layer {index} · {label} ({alpha_summary(info)}): {self._rel(piece)}"
+            for index, (piece, label, info) in enumerate(zip(paths, labels, infos))
+        ]
+        lines += notes
+        lines.append(self._sheet_line(sheet) + " Its last tile is all layers stacked, to check they line up.")
+        lines.append(
+            "Stack order: layer 0 at the bottom, then 1, 2, … To change one element, change its layer file and "
+            "stack the layers again in that order (for example with execute_python and Pillow's Image.alpha_composite)."
+        )
+        return "\n".join(lines)
+
+    async def _cut_out_objects(self, image=None, objects=None, placement=None, regions=None, size=None) -> str:
+        if not str(image or "").strip():
+            return "Error: 'image' is required: the picture to cut objects out of, e.g. 'images/photo.jpg'."
+        path = self._resolve_input(str(image))
+        if path is None:
+            return f"Error: '{image}' is not an image in your workspace. List the files first if you are unsure of the name."
+        try:
+            names = self._descriptions(objects, CUTOUT_MAX_OBJECTS, "objects")
+            boxes = parse_regions(regions)
+        except ValueError as e:
+            return f"Error: {e}."
+        if not names:
+            return "Error: 'objects' is required: what to cut out, e.g. [\"the red espresso machine\"]."
+        placement = _one_of(placement, CUTOUT_PLACEMENTS, "centered")
+        size = _one_of(size, LAYER_SIZES, DEFAULT_SIZE)
+        config = types.GenerateContentConfig(
+            response_modalities=["TEXT", "IMAGE"],
+            # "high" for several objects or marked ones, as the guide advises; else the model's default.
+            thinking_config=types.ThinkingConfig(thinking_level="HIGH") if len(names) > 1 or boxes else None,
+            image_config=types.ImageConfig(background="TRANSPARENT", image_size=size),
+            http_options=types.HttpOptions(timeout=LAYER_TIMEOUT_MS),
+        )
+        started = time.monotonic()
+        temp_paths: List[Path] = []
+        try:
+            contents: list = [await self._input_part(path, temp_paths)]
+            if boxes:
+                marked = await asyncio.to_thread(self._marked_copy, path, boxes, temp_paths)
+                contents.append(await self._input_part(marked, temp_paths))
+            contents.append(cutout_prompt(names, placement, marked=bool(boxes)))
+            response = await self._nano_banana(contents, config)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("Cut-out failed (%s): %s", GEMINI_LAYER_MODEL, e)
+            return f"Error: could not cut out the objects with {GEMINI_LAYER_MODEL}: {e}{nano_banana_hint(e)}"
+        finally:
+            self._cleanup(temp_paths)
+
+        images = [data for data in (inline_image(p) for p in response_parts(response)) if data]
+        if not images:
+            return f"No cut-out came back from {GEMINI_LAYER_MODEL}: {no_image_reason(response)}."
+        stem = f"cutout_{uuid.uuid4().hex[:8]}"
+        paths = await self._save_pieces(images, stem, start=1)
+        labels = names if len(paths) == len(names) else [f"object {i}" for i in range(1, len(paths) + 1)]
+        infos = await asyncio.to_thread(lambda: [describe_alpha(p) for p in paths])
+        sheet = await self._sheet(paths, [f"{i}: {label}" for i, label in enumerate(labels, start=1)], stem, stacked=False)
+        total = len(paths)
+        for index, (piece, label) in enumerate(zip(paths, labels), start=1):
+            title = f"Cut-out {index}/{total} · {label}" if total > 1 else f"Cut-out · {label}"
+            await self.sender.send_document(str(piece), caption=self._piece_caption(title, size))
+
+        notes: List[str] = []
+        if len(paths) != len(names):
+            notes.append(f"{len(names)} cut-outs were asked for and {len(paths)} came back, so they are not named.")
+        for index, info in enumerate(infos, start=1):
+            if not info["transparent"]:
+                notes.append(f"Cut-out {index} came back without transparency.")
+            elif info["box"] is None:
+                notes.append(f"Cut-out {index} is empty.")
+        lines = [
+            f"Cut {len(paths)} object(s) out of {self._rel(path)} with {GEMINI_LAYER_MODEL} ({size}, placement "
+            f"{placement}{', marked regions' if boxes else ''}) in {time.monotonic() - started:.0f}s; each was sent "
+            "to the user as a file."
+        ]
+        lines += [
+            f"- Cut-out {index} · {label} ({alpha_summary(info)}): {self._rel(piece)}"
+            for index, (piece, label, info) in enumerate(zip(paths, labels, infos), start=1)
+        ]
+        lines += notes
+        lines.append(self._sheet_line(sheet))
+        return "\n".join(lines)
 
     # ---- animations (GIF) -------------------------------------------------
     async def _send_animation(self, path: Path, caption: str) -> None:
@@ -1322,8 +1861,8 @@ def _flag(value) -> bool:
     return bool(value)
 
 
-def _closest_ratio(path: Path) -> str:
-    """The IMAGE_ASPECT_RATIOS entry closest to a picture's shape (as displayed), 1:1 if unreadable."""
+def _closest_ratio(path: Path, ratios: Iterable[str] = IMAGE_ASPECT_RATIOS) -> str:
+    """The entry of ``ratios`` closest to a picture's shape (as displayed), 1:1 if unreadable."""
     try:
         with PIL.Image.open(path) as img:
             width, height = PIL.ImageOps.exif_transpose(img).size
@@ -1334,7 +1873,7 @@ def _closest_ratio(path: Path) -> str:
         w, h = (int(x) for x in ratio.split(":"))
         return abs(math.log((width / height) / (w / h)))
 
-    return min(IMAGE_ASPECT_RATIOS, key=distance)
+    return min(ratios, key=distance)
 
 
 def _read_head(path: Path, size: int = 16) -> bytes:
