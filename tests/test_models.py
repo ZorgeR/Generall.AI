@@ -10,7 +10,7 @@ OVERRIDE_VARS = [
     "ANTHROPIC_MAX_TOKENS_FAST_SHORT",
     "OPENAI_MODEL", "VIDEO_FRAMES_MODEL", "OPENAI_REASONING_EFFORT",
     "WHISPER_MODEL", "EMBEDDING_MODEL", "EMBEDDING_DIMENSION",
-    "GEMINI_IMAGE_MODEL_FLASH", "GEMINI_IMAGE_MODEL_PRO", "GPT_IMAGE_MODEL", "GPT_IMAGE_MODEL_FAST",
+    "GEMINI_IMAGE_MODEL_FLASH", "GEMINI_IMAGE_MODEL_PRO", "GEMINI_LAYER_MODEL", "GPT_IMAGE_MODEL", "GPT_IMAGE_MODEL_FAST",
     "GPT_ANIMATION_MODEL", "GPT_ANIMATION_MODEL_FAST",
     "VEO_MODEL", "VIDEO_TOOLS", "VEO_GENERATE_AUDIO", "GOOGLE_VERTEX_API_KEY", "GOOGLE_VERTEX_CREDENTIALS",
     "PERPLEXITY_MODEL", "TTS_MODEL",
@@ -43,8 +43,11 @@ def test_defaults(clean_models):
     assert m.WHISPER_MODEL == "whisper-1"
     assert m.EMBEDDING_MODEL == "text-embedding-3-small"
     assert m.EMBEDDING_DIMENSION == 1536
-    assert m.GEMINI_IMAGE_MODEL_FLASH == "gemini-3.1-flash-image-preview"
-    assert m.GEMINI_IMAGE_MODEL_PRO == "gemini-3-pro-image-preview"
+    # the -preview ids were shut down on 2026-06-25: Nano Banana 3 and the GA Pro image model replace them
+    assert m.GEMINI_IMAGE_MODEL_FLASH == "gemini-nano-banana-3"
+    assert m.GEMINI_IMAGE_MODEL_PRO == "gemini-3-pro-image"
+    assert m.GEMINI_LAYER_MODEL == "gemini-nano-banana-3"
+    assert m.IMAGE_BACKENDS["story"].max_input_images == 14
     assert m.GPT_IMAGE_MODEL == "gpt-image-2.6-sunburst"
     assert m.GPT_IMAGE_MODEL_FAST == "gpt-image-2.6-flare"
     assert m.GPT_ANIMATION_MODEL == "gpt-image-2.6-sunburst"
@@ -143,9 +146,15 @@ def test_estimate_image_cost(clean_models):
     for model in (m.GPT_IMAGE_MODEL, m.GPT_IMAGE_MODEL_FAST, m.GPT_ANIMATION_MODEL, m.GPT_ANIMATION_MODEL_FAST,
                   "gpt-image-2.5-sunburst", "gpt-image-2.5-flare"):
         assert m.estimate_image_cost(model, 1_000_000, 1_000_000, 1_000_000) == 5.0 + 8.0 + 30.0
-    # Gemini Flash Image: $0.50 input (text and images), $60 output per 1M
-    assert m.estimate_image_cost(m.GEMINI_IMAGE_MODEL_FLASH, 1_000_000, 0, 1_000_000) == 0.5 + 60.0
-    assert m.estimate_image_cost(m.GEMINI_IMAGE_MODEL_PRO, 1000, 0, 1000) is None
+    # Nano Banana (model pages, December 2026): one input rate, image output, text + thinking output
+    assert m.estimate_image_cost("gemini-nano-banana-3", 1_000_000, 1_000_000, 1_000_000, 1_000_000) == 1.5 + 1.5 + 30.0 + 7.5
+    assert m.estimate_image_cost("gemini-3.1-flash-image", 1_000_000, 0, 1_000_000, 1_000_000) == 0.5 + 60.0 + 3.0
+    assert m.estimate_image_cost("gemini-3-pro-image", 0, 1_000_000, 1_000_000, 1_000_000) == 2.0 + 120.0 + 12.0
+    # a 2K Nano Banana 3 image is 1,680 output tokens: $0.0504
+    assert abs(m.estimate_image_cost(m.GEMINI_LAYER_MODEL, 0, 0, 1680) - 0.0504) < 1e-9
+    # text output of a model without its own rate is billed at the image output rate (OpenAI reports none)
+    assert m.estimate_image_cost(m.GPT_IMAGE_MODEL, 0, 0, 0, 1_000_000) == 30.0
+    assert m.estimate_image_cost("gemini-unknown-image", 1000, 0, 1000) is None
 
 
 def test_estimate_video_cost(clean_models):

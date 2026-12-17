@@ -52,8 +52,8 @@ One table, in `app/models.py`, is the only place that knows a provider's dialect
 |---|---|---|---|---|---|---|---|
 | `auto`, `best` | `gpt-image-2.5-sunburst` (`GPT_IMAGE_MODEL`) — most capable, generation and editing | yes | yes | yes (`images.edit`, many files) | pixel `WxH` derived from ratio + tier | ladder, passed through | `n=` in one call |
 | `fast` | `gpt-image-2.5-flare` (`GPT_IMAGE_MODEL_FAST`) — fast everyday generation, lower quality | yes | yes | yes | same | ladder | `n=` |
-| `story` | `gemini-3.1-flash-image-preview` (`GEMINI_IMAGE_MODEL_FLASH`) | yes | yes | yes (≤3) | ratio + `1K/2K/4K` | none | sequential calls |
-| `story` (pro) | `gemini-3-pro-image-preview` (`GEMINI_IMAGE_MODEL_PRO`) | yes | yes | yes (≤3) | ratio + tier | none | sequential calls |
+| `story` | `gemini-nano-banana-3` (`GEMINI_IMAGE_MODEL_FLASH`; was `gemini-3.1-flash-image-preview`, shut down 2026-06-25) | yes | yes | yes (≤14) | ratio + `1K/2K/4K` | none | sequential calls |
+| `story` (pro) | `gemini-3-pro-image` (`GEMINI_IMAGE_MODEL_PRO`; was `gemini-3-pro-image-preview`) | yes | yes | yes (≤14) | ratio + tier | none | sequential calls |
 
 Each row is a `Backend` record: model id, which operations it supports, its quality vocabulary, its
 size function, its variant strategy, and its per-call image limit. Dispatch reads the record; no
