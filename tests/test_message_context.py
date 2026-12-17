@@ -411,3 +411,17 @@ async def test_forwarded_text_job(run_turn):
                                                       message_id=1))
     await messages._run_text(FakeBot(), m, USER, None, ctx())
     assert prompt_of(run_turn) == f"[Forwarded from Daily News ({REPLY_WHEN})]\n\nMarkets up"
+
+
+def test_an_expandable_quote_of_bot_api_10_5_keeps_its_text():
+    """Bot API 10.5 (aiogram 3.34) gives an expandable quotation ``blocks`` and a ``credit`` instead of ``text``;
+    a stand-in object keeps the test independent of the installed aiogram (3.31 has only ``text``)."""
+    from aiogram.types import RichBlockParagraph
+
+    from bot.message_context import _rich_text
+
+    paragraph = RichBlockParagraph.model_validate({"type": "paragraph", "text": "hidden detail"})
+    quote_10_5 = SimpleNamespace(blocks=[paragraph], credit="Bob", text=None)
+    quote_10_4 = SimpleNamespace(text="old style quote")
+    assert _rich_text([quote_10_5]) == "hidden detail\nBob"
+    assert _rich_text([quote_10_4]) == "old style quote"

@@ -170,7 +170,7 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             (IANA names in any case, ALIASES of ~60 cities/countries consulted first), zone_of, format_local,
                             to_utc, COMMON_ZONES (the /timezone picker), zone_from_location (optional timezonefinder, lazy)
     ui.py                   answer_md/edit_md helpers: legacy Markdown with plain-text fallback
-    widgets.py              Telegram widgets (Bot API 10.4; aiogram 3.31 has 10.3): the methods SendWidget /
+    widgets.py              Telegram widgets (Bot API 10.4; aiogram has them since 3.32, the code still declares its own): the methods SendWidget /
                             EditMessageWidgetData / AnswerWidgetQuery (called as `await bot(m)`), the server's limits
                             (measure = zlib level 9; check_html, check_state, state_value: "" → CLEARED_STATE "null"),
                             lint (PROBLEMS that break a widget, NOTES), the sticky unsupported flag (a 404 from the Bot API
@@ -409,9 +409,8 @@ Deployment facts that are easy to get wrong:
   "unsupported message"; users turn them off per chat in `/settings` → Rich Messages.
 - Widgets (`sendWidget`, Bot API 10.4, released 2026-11-09) need a Bot API server that knows them. Every deploy
   already pulls `aiogram/telegram-bot-api:latest` (`remote_deploy.sh`); that image is built daily at 04:20 UTC from
-  tdlib/telegram-bot-api master (whose 10.4 commit landed 2026-11-09 12:28 UTC, after that day's clone: the image
-  of 2026-11-09 is still `10.3`), tagged with the source's version, so the first `10.4` / `latest` image comes from
-  the 2026-11-10 run. Until a deploy pulls it, the local server answers `sendWidget` with a 404. `on_startup` asks it once
+  tdlib/telegram-bot-api master and tagged with the source's version (`10.5` on 2026-12-17), so a deploy brings a
+  server with widgets. An older local server answers `sendWidget` with a 404. `on_startup` asks it once
   (`widgets.probe`: `sendWidget` to chat 0, nothing is sent; 400 = known, 404 = not) and without widget support the
   four widget tools and their notes are not offered at all (`widgets.available()`; one WARNING line); the first
   deploy after the image has 10.4 turns them on, with no code change (a restart re-probes). An unclear probe (no
@@ -1807,14 +1806,19 @@ name; a new temp dir needs its own `.gitignore` line).
 - The widget tools and their notes are part of the tool list and the static prompt: adding or changing them, and
   their appearing once the Bot API server gains 10.4 (or disappearing after a 404), strips stored thinking once
   (fingerprint change), as for any tool change.
-- aiogram knows nothing of widgets (3.31.0 of 2026-08-26 was still the latest release on 2026-11-09, the day Bot
-  API 10.4 came out; its dev-3.x branch was still 10.3): the field names were checked against telegram-bot-api
-  10.4's own serializers (`Client::JsonWidget`, `JsonWidgetQuery`, `process_send_widget_query`,
+- aiogram 3.31 knows nothing of widgets; 3.32.0 (2026-11-15) added Bot API 10.4 and 3.34.0 (2026-11-22) 10.5, with
+  native `SendWidget` / `EditMessageWidgetData` / `AnswerWidgetQuery`, `Update.widget_query`, `Message.widget` and a
+  `router.widget_query` observer. The code keeps its own declarations on purpose (no migration yet; it runs on
+  3.31 and 3.34 alike, the whole suite passes on both): the field names were checked against telegram-bot-api
+  10.4's own serializers and match aiogram's (`Client::JsonWidget`, `JsonWidgetQuery`, `process_send_widget_query`,
   `process_edit_message_widget_data_query`, `process_answer_widget_query_query`); the three methods are ordinary `TelegramMethod` subclasses (as aiogram's own
   methods are; it only serializes them, the server must know them), and `widgets.raw_field` reads `widget_query`
   and `Message.widget` from `model_extra` OR from a declared field, so an aiogram with Bot API 10.4 (which
   `aiogram>=3.31.0` lets a deploy install) keeps working: `tests/test_widgets.py` simulates one. Its native
-  methods can replace ours then; until then a field Telegram adds is a field on the method class.
+  methods can replace ours (a later change); until then a field Telegram adds is a field on the method class. aiogram
+  3.34 validates widget payloads strictly (`Widget.html`, `WidgetQuery.type`, `from.is_bot` required), so test fakes
+  must look like the real server's JSON. Bot API 10.5 also gave `RichBlockExpandableBlockQuotation` `blocks` (+
+  `credit`) instead of `text`: `message_context._rich_text` reads `blocks` when present, else `text`.
 
 ## README vs code
 

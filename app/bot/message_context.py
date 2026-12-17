@@ -193,7 +193,12 @@ def _rich_text(blocks: list) -> str:
         elif isinstance(block, RichBlockMathematicalExpression):
             lines.append(block.expression)
         else:  # paragraph, heading, pre, footer, quotations: ``text``; media blocks: ``caption``
-            lines.append(_flatten(getattr(block, "text", None)))
+            inner = getattr(block, "blocks", None)  # Bot API 10.5: an expandable quotation holds blocks, not text
+            if isinstance(inner, list):
+                lines.append(_rich_text(inner))
+                lines.append(_flatten(getattr(block, "credit", None)))
+            else:
+                lines.append(_flatten(getattr(block, "text", None)))
             caption = getattr(block, "caption", None)
             if caption is not None and getattr(caption, "text", None) is not None:
                 lines.append(_flatten(caption.text))

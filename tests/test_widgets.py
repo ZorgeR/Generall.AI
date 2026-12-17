@@ -63,7 +63,8 @@ class FakeBot:
             self._id += 1
             return Message.model_validate({
                 "message_id": self._id, "date": 1762400000, "chat": CHAT,
-                "widget": {"width": 0, "height": 0, **({"id": "777"} if method.is_shared else {})},
+                # as telegram-bot-api writes Message.widget (Client::JsonWidget): html always, the rest when set
+                "widget": {"html": method.html, **({"id": "777"} if method.is_shared else {})},
             })
         return True
 
@@ -444,7 +445,9 @@ def chat(monkeypatch):
 
 
 def query(data="refresh", message_id=901, chat=CHAT, qid="q1", **extra):
-    return {"id": qid, "from": {"id": 42, "first_name": "Alice", "username": "alice"}, "chat": chat,
+    """A widget_query as telegram-bot-api 10.4 writes it (aiogram 3.34 validates every required field)."""
+    return {"id": qid, "from": {"id": 42, "is_bot": False, "first_name": "Alice", "username": "alice"}, "chat": chat,
+            "type": {"type": "data"},
             "message_id": message_id, "chat_instance": "-1", "data": data, **extra}
 
 
@@ -639,7 +642,9 @@ def test_a_reply_to_a_widget_says_so():
 def test_query_of_reads_the_raw_update():
     update = Update.model_validate({"update_id": 1, "widget_query": query()})
     assert wq.query_of(update) == (query(), False)
-    copy = Update.model_validate({"update_id": 2, "shared_widget_query": {"id": "q", "data": "x", "widget_id": "7"}})
+    copy = Update.model_validate({"update_id": 2, "shared_widget_query": {
+        "id": "q", "from": {"id": 5, "is_bot": False, "first_name": "Eve"}, "type": {"type": "data"}, "data": "x",
+        "widget_id": "7"}})
     assert wq.query_of(copy)[1] is True
     plain = Update.model_validate({"update_id": 3, "message": {"message_id": 1, "date": 1, "chat": CHAT, "text": "hi"}})
     assert wq.query_of(plain) == (None, False)
