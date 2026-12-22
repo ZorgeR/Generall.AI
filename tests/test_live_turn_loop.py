@@ -894,7 +894,7 @@ def test_a_stored_system_notice_is_sent_as_a_block_to_a_model_without_them(agent
 
 
 @pytest.mark.parametrize("model, ok", [
-    ("claude-sonnet-5-5", True), ("claude-haiku-5-5", True), ("claude-opus-5-5", True), ("claude-opus-5", True),
+    ("claude-sonnet-5-6", True), ("claude-opus-5-6", True), ("claude-sonnet-5-5", True), ("claude-haiku-5-5", True), ("claude-opus-5-5", True), ("claude-opus-5", True),
     ("claude-opus-4-8", True), ("claude-fable-5-1", True), ("claude-mythos-5", True), ("anthropic.claude-haiku-5-5", True),
     ("us.anthropic.claude-sonnet-5-5", True), ("claude-sonnet-5", False), ("claude-sonnet-4-6", False),
     ("claude-haiku-4-5", False), ("", False), (None, False),

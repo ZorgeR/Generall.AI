@@ -1462,7 +1462,7 @@ Memory semantics worth knowing before touching `ChainOfThoughtAgent.generate_res
   block of each user turn; it is stored with the turn (see "Preserved thinking" in Known pitfalls), and only
   memory lines the transcript has not shown yet are included, so the previous turn is a cache read.
   `ToolTrace.add_usage(usage, model)` accumulates `usage` per turn and per model; the status line shows the
-  cached share and an estimated cost (`models.MODEL_PRICES`, cache reads ×0.1, writes ×1.25), and
+  cached share and an estimated cost (`models.MODEL_PRICES`, cache reads ×0.1 or ×0.05 per `CACHE_READ_MULTIPLIERS`, writes ×1.25), and
   `agent_runner.record_usage` stores one `usage_events` row per model (plus, through `record_late_usage`, one row
   per later addition from a call still running in the background); `/stats` (admin) shows tokens, cost
   and top spenders, per day too (`get_daily_series`, the dashboard's cost chart); `/usage` shows the user their
@@ -1552,15 +1552,15 @@ the matching ceiling, `request_options_for(model, thinking)` / `max_tokens_for(m
 for ANY Anthropic model (`{}` and `ANTHROPIC_MAX_TOKENS_FAST` for `ANTHROPIC_MODEL_FAST`, which is what the
 loop, the final call and the judge use, so speed mode works), `anthropic_text(message)` the text blocks (the
 first block may be thinking), `supports_system_messages(model)` whether the model takes a mid-conversation
-`{"role": "system"}` message (`SYSTEM_MESSAGE_MODEL_PREFIXES`: Opus 5.x, Opus 4.8, Fable 5, Mythos 5, Sonnet 5.5,
+`{"role": "system"}` message (`SYSTEM_MESSAGE_MODEL_PREFIXES`: Opus 5.x, Opus 4.8, Fable 5, Mythos 5, Sonnet 5.5 / 5.6,
 Haiku 5.5; not Sonnet 5; a Bedrock `…anthropic.` prefix is ignored; a change of model there needs a new prefix),
 and `openai_reasoning_options(model)` returns `{"reasoning_effort": OPENAI_REASONING_EFFORT}` for the two OpenAI
 reasoning models and `{}` for anything else. No other file holds a model literal.
 
 | Purpose | Model / API (default; env override) | Request options | Used by |
 |---|---|---|---|
-| Agent loop, judge, final compile (modes auto and intelligence) | `claude-sonnet-5-5` via `anthropic.AsyncAnthropic` (`ANTHROPIC_MODEL`) | adaptive thinking always; loop and final call: effort `high` + summarized display when the user's `thinking` setting is on (or mode intelligence), effort `low` + omitted display when off; judge: light mode, max_tokens 2048; the loop and final call always stream; all built with `request_options_for(self.model, …)` | `agents/main.py` |
-| Document & image description fallbacks (PDFs over the block limits, failed extraction, `describe_image(model="anthropic")`, `read_document` on unknown types) | `claude-sonnet-5-5` (`ANTHROPIC_MODEL`) | light mode (adaptive, effort `low`, display omitted); max_tokens 4096 / 8192 / 16000 leave room for thinking; text read with `anthropic_text` | `bot/media.py` via `bot/clients.py` clients |
+| Agent loop, judge, final compile (modes auto and intelligence) | `claude-sonnet-5-6` via `anthropic.AsyncAnthropic` (`ANTHROPIC_MODEL`) | adaptive thinking always; loop and final call: effort `high` + summarized display when the user's `thinking` setting is on (or mode intelligence), effort `low` + omitted display when off; judge: light mode, max_tokens 2048; the loop and final call always stream; all built with `request_options_for(self.model, …)` | `agents/main.py` |
+| Document & image description fallbacks (PDFs over the block limits, failed extraction, `describe_image(model="anthropic")`, `read_document` on unknown types) | `claude-sonnet-5-6` (`ANTHROPIC_MODEL`) | light mode (adaptive, effort `low`, display omitted); max_tokens 4096 / 8192 / 16000 leave room for thinking; text read with `anthropic_text` | `bot/media.py` via `bot/clients.py` clients |
 | Topic/summary, complexity classifier, "simple" answers, fast subagents, transcript summaries; the whole tool loop in mode speed | `claude-haiku-5-5` (`ANTHROPIC_MODEL_FAST`) | none: no `effort`, no `thinking` parameter (accepted by every model; Haiku 4.5 rejected both; `request_options_for` returns `{}`). Answers are read with `anthropic_text` and short calls get `ANTHROPIC_MAX_TOKENS_FAST_SHORT` (2048), in case the model thinks by default; the loop gets `ANTHROPIC_MAX_TOKENS_FAST` (16000) | `agents/main.py` |
 | Critique | `gpt-6.1-sol` structured output (`beta.chat.completions.parse`) (`OPENAI_MODEL`) | `reasoning_effort` = `high` (`OPENAI_REASONING_EFFORT`); no `temperature`/`max_tokens` | `agents/main.py` |
 | GPT vision: `describe_image(model="openai")` second opinion only (photos are no longer pre-described) | `gpt-6.1-sol` (`OPENAI_MODEL`) | `reasoning_effort` `high`; writes its own `usage_events` row | `bot/media.py` via `agents/vision_tools.py` |
@@ -1827,7 +1827,7 @@ name; a new temp dir needs its own `.gitignore` line).
 
 ## README vs code
 
-- README model names (Claude Sonnet 5.5 / GPT-6.1 / GPT-6, gpt-image-2.6 / Gemini image models,
+- README model names (Claude Sonnet 5.6 / GPT-6.1 / GPT-6, gpt-image-2.6 / Gemini image models,
   text-embedding-3-small) now match the defaults in `app/models.py`; if they drift again, `app/models.py` wins.
 - The README's feature list was realigned with the code in the v3 wave: there are no SSH or Shodan tools
   (SSH is only possible via `run_shell_script` inside the sandbox, where openssh-client is installed, with
@@ -2077,9 +2077,9 @@ name; a new temp dir needs its own `.gitignore` line).
   path slices `[base_len:]` and keeps every one of them, judge/critique/SYSTEM NOTICE (`_ephemeral`) included,
   so never insert or drop messages in the request path. `_request_messages` only strips keys starting with `_`
   (and, for a model without system messages, sends a stored system notice as a `<bot_notice>` user block).
-- **Preserved thinking (Sonnet 5.5): the transcript is append-only.** The API binds each thinking block to the
-  model, system prompt, tools and every message before it; a changed one is a 400 for accounts created on or
-  after 2026-08-31 (older accounts are not enforced). So the stored transcript is exactly what was sent: the
+- **Preserved thinking (since Sonnet 5.5): the transcript is append-only.** The API binds each thinking block to the
+  model, system prompt, tools and every message before it; a changed one is a 400, on Sonnet 5.6 and
+  Opus 5.6 for every account (on the 5.5 models only for some, newer accounts always). So the stored transcript is exactly what was sent: the
   `<context>` block is stored with its turn, tool results are cut (`transcript.cap_text`) before the model sees
   them, empty text blocks are dropped when the assistant message is appended, and redacted_thinking blocks go
   back unchanged. The final answer is stored text-only; that is safe because no later block depends on it.

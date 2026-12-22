@@ -29,7 +29,7 @@ def clean_models(monkeypatch):
 
 def test_defaults(clean_models):
     m = clean_models
-    assert m.ANTHROPIC_MODEL == "claude-sonnet-5-5"
+    assert m.ANTHROPIC_MODEL == "claude-sonnet-5-6"
     assert m.ANTHROPIC_EFFORT == "high"
     assert m.ANTHROPIC_EFFORT_LIGHT == "low"
     assert (m.ANTHROPIC_MAX_TOKENS, m.ANTHROPIC_MAX_TOKENS_LIGHT) == (64000, 16000)
@@ -130,8 +130,11 @@ def test_openai_reasoning_options(clean_models):
 
 def test_estimate_cost(clean_models):
     m = clean_models
-    # 1M input at $2 + 1M cache reads at 10% + 1M cache writes at 125% + 1M output at $10
-    assert m.estimate_cost("claude-sonnet-5-5", 1_000_000, 1_000_000, 1_000_000, 1_000_000) == 2.0 + 0.2 + 2.5 + 10.0
+    # 1M input at $2 + 1M cache reads at 5% + 1M cache writes at 125% + 1M output at $10
+    for model in ("claude-sonnet-5-6", "claude-sonnet-5-5"):
+        assert m.estimate_cost(model, 1_000_000, 1_000_000, 1_000_000, 1_000_000) == pytest.approx(2.0 + 0.1 + 2.5 + 10.0)
+    assert m.estimate_cost("claude-opus-5-6", 1_000_000, 1_000_000, 1_000_000) == pytest.approx(4.0 + 20.0 + 0.2)
+    assert m.estimate_cost("claude-haiku-5-5", 0, 0, 1_000_000) == pytest.approx(0.01)  # the usual 10%
     assert m.estimate_cost("claude-haiku-4-5", 1000, 0) == 0.001  # kept for older usage rows
     assert m.estimate_cost(m.ANTHROPIC_MODEL_FAST, 1_000_000, 1_000_000) == 0.10 + 0.50
     assert m.estimate_cost("some-unknown-model", 1000, 1000) is None
