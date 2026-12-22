@@ -67,7 +67,7 @@ ANTHROPIC_MAX_TOKENS_FAST_SHORT = int(_env("ANTHROPIC_MAX_TOKENS_FAST_SHORT", "2
 # OpenAI reasoning models - critique (agents/main.py) and GPT vision on photos
 # (bot/media.py); video frame description (bot/media.py)
 # ---------------------------------------------------------------------------
-OPENAI_MODEL = _env("OPENAI_MODEL", "gpt-6.1-sol")
+OPENAI_MODEL = _env("OPENAI_MODEL", "gpt-6.2-sol")
 VIDEO_FRAMES_MODEL = _env("VIDEO_FRAMES_MODEL", "gpt-6-luna")
 # ``reasoning_effort`` for both models above (low | medium | high). Reasoning
 # models reject ``temperature`` / ``top_p`` and take ``max_completion_tokens``
@@ -400,6 +400,7 @@ MODEL_PRICES: dict[str, tuple[float, float]] = {
     "claude-opus-5": (5.0, 25.0),
     "claude-opus-4-8": (5.0, 25.0),
     "claude-opus-4-7": (5.0, 25.0),
+    "gpt-6.2-sol": (2.0, 10.0),
     "gpt-6.1-sol": (2.0, 10.0),
     "gpt-6-luna": (0.1, 0.5),
 }

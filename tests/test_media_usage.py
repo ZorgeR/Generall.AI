@@ -40,7 +40,7 @@ async def test_photo_description_records_usage(tracker, monkeypatch, tmp_path):
     [(user_id, row)] = tracker.rows
     assert user_id == "42" and row["model"] == media.OPENAI_MODEL and row["api_calls"] == 1
     assert row["input_tokens"] == 1_000_000 and row["output_tokens"] == 200_000
-    assert abs(row["cost_usd"] - (2.0 + 2.0)) < 1e-9  # gpt-6.1-sol: $2 in, $10 out per 1M
+    assert abs(row["cost_usd"] - (2.0 + 2.0)) < 1e-9  # gpt-6.2-sol: $2 in, $10 out per 1M
 
 
 async def test_video_frames_record_usage(tracker, monkeypatch, tmp_path):

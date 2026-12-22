@@ -19,7 +19,7 @@ zone, SMS, S3, TTS, button questions, a user profile, the sandbox status, backgr
 browser toolset (an interactive Chromium per user, in its own container, with saved logins)
 plus the tools of the user's MCP servers (a bearer token or an OAuth sign-in in one tap), persists multi-layer memory per user on disk
 (transcript, summaries + embeddings, profile), and replies in Telegram. Claude drives
-the tool loop; OpenAI (`gpt-6.1-sol`) is only consulted by the optional critique step,
+the tool loop; OpenAI (`gpt-6.2-sol`) is only consulted by the optional critique step,
 which can force a rewrite, and by the `describe_image` second opinion. OpenAI, Google
 Gemini/Veo, Perplexity, Tavily, ElevenLabs, Twilio and Whisper otherwise serve specific
 side tasks.
@@ -819,7 +819,7 @@ worker → _run_text → prompt = message_context.with_reference(text, message, 
        │        call ChainOfThoughtAgent._read_early_messages read the inbox once, into the turn's own user message)
        │     gate fails → tool_use blocks silently dropped, text goes on to critique/judge/return
        │        (budget spent → AgentAnthropic.limit_reached, which offers ▶️ Continue)
-       │     else optional critique (OpenAI gpt-6.1-sol) / judge (Claude yes/no, same request_options_for) re-prompts → return
+       │     else optional critique (OpenAI gpt-6.2-sol) / judge (Claude yes/no, same request_options_for) re-prompts → return
        │        (both judge the answer against with_messages_read(question, inbox): the messages read mid-turn included)
        │     for-loop exhausted → forced "SYSTEM NOTICE" final call with the loop's tools and tool_choice none (same thinking mode;
        │        limit_reached too)
@@ -1562,8 +1562,8 @@ reasoning models and `{}` for anything else. No other file holds a model literal
 | Agent loop, judge, final compile (modes auto and intelligence) | `claude-sonnet-5-6` via `anthropic.AsyncAnthropic` (`ANTHROPIC_MODEL`) | adaptive thinking always; loop and final call: effort `high` + summarized display when the user's `thinking` setting is on (or mode intelligence), effort `low` + omitted display when off; judge: light mode, max_tokens 2048; the loop and final call always stream; all built with `request_options_for(self.model, …)` | `agents/main.py` |
 | Document & image description fallbacks (PDFs over the block limits, failed extraction, `describe_image(model="anthropic")`, `read_document` on unknown types) | `claude-sonnet-5-6` (`ANTHROPIC_MODEL`) | light mode (adaptive, effort `low`, display omitted); max_tokens 4096 / 8192 / 16000 leave room for thinking; text read with `anthropic_text` | `bot/media.py` via `bot/clients.py` clients |
 | Topic/summary, complexity classifier, "simple" answers, fast subagents, transcript summaries; the whole tool loop in mode speed | `claude-haiku-5-5` (`ANTHROPIC_MODEL_FAST`) | none: no `effort`, no `thinking` parameter (accepted by every model; Haiku 4.5 rejected both; `request_options_for` returns `{}`). Answers are read with `anthropic_text` and short calls get `ANTHROPIC_MAX_TOKENS_FAST_SHORT` (2048), in case the model thinks by default; the loop gets `ANTHROPIC_MAX_TOKENS_FAST` (16000) | `agents/main.py` |
-| Critique | `gpt-6.1-sol` structured output (`beta.chat.completions.parse`) (`OPENAI_MODEL`) | `reasoning_effort` = `high` (`OPENAI_REASONING_EFFORT`); no `temperature`/`max_tokens` | `agents/main.py` |
-| GPT vision: `describe_image(model="openai")` second opinion only (photos are no longer pre-described) | `gpt-6.1-sol` (`OPENAI_MODEL`) | `reasoning_effort` `high`; writes its own `usage_events` row | `bot/media.py` via `agents/vision_tools.py` |
+| Critique | `gpt-6.2-sol` structured output (`beta.chat.completions.parse`) (`OPENAI_MODEL`) | `reasoning_effort` = `high` (`OPENAI_REASONING_EFFORT`); no `temperature`/`max_tokens` | `agents/main.py` |
+| GPT vision: `describe_image(model="openai")` second opinion only (photos are no longer pre-described) | `gpt-6.2-sol` (`OPENAI_MODEL`) | `reasoning_effort` `high`; writes its own `usage_events` row | `bot/media.py` via `agents/vision_tools.py` |
 | Video frame description | `gpt-6-luna` (`VIDEO_FRAMES_MODEL`) | `reasoning_effort` `high`; no `max_completion_tokens` (it would cap reasoning + answer together) | `bot/media.py` |
 | Transcription | `whisper-1` (`WHISPER_MODEL`) via a second client keyed by `OPENAI_API_KEY_WHISPER` (falls back to `OPENAI_API_KEY`); >24 MB chunked | none | `bot/media.py` `transcribe_audio` |
 | Embeddings | `text-embedding-3-small` (`EMBEDDING_MODEL`), dim 1536 (`EMBEDDING_DIMENSION`, must match the model's vector size); a model change makes every existing index stale and it is rebuilt from `conversations/*.json` in the background (no manual migration; searches return nothing for that user until it finishes) | none; cosine over L2-normalized vectors (`IndexFlatIP`) | `agents/embeddings.py` |
@@ -1827,7 +1827,7 @@ name; a new temp dir needs its own `.gitignore` line).
 
 ## README vs code
 
-- README model names (Claude Sonnet 5.6 / GPT-6.1 / GPT-6, gpt-image-2.6 / Gemini image models,
+- README model names (Claude Sonnet 5.6 / GPT-6.2 / GPT-6, gpt-image-2.6 / Gemini image models,
   text-embedding-3-small) now match the defaults in `app/models.py`; if they drift again, `app/models.py` wins.
 - The README's feature list was realigned with the code in the v3 wave: there are no SSH or Shodan tools
   (SSH is only possible via `run_shell_script` inside the sandbox, where openssh-client is installed, with
