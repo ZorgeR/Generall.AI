@@ -29,17 +29,17 @@ def clean_models(monkeypatch):
 
 def test_defaults(clean_models):
     m = clean_models
-    assert m.ANTHROPIC_MODEL == "claude-sonnet-5-5"
+    assert m.ANTHROPIC_MODEL == "claude-sonnet-5-6"
     assert m.ANTHROPIC_EFFORT == "high"
     assert m.ANTHROPIC_EFFORT_LIGHT == "low"
     assert (m.ANTHROPIC_MAX_TOKENS, m.ANTHROPIC_MAX_TOKENS_LIGHT) == (64000, 16000)
     assert m.ANTHROPIC_MODEL_FAST == "claude-haiku-5-5"
     assert m.ANTHROPIC_MAX_TOKENS_FAST_SHORT == 2048
     assert m.request_options_for(m.ANTHROPIC_MODEL_FAST, True) == {}  # fast-model calls stay plain
-    assert m.OPENAI_MODEL == "gpt-6.1-sol"
+    assert m.OPENAI_MODEL == "gpt-6.2-sol"
     assert m.VIDEO_FRAMES_MODEL == "gpt-6-luna"
     assert m.OPENAI_REASONING_EFFORT == "high"
-    assert m.OPENAI_REASONING_MODELS == {"gpt-6.1-sol", "gpt-6-luna"}
+    assert m.OPENAI_REASONING_MODELS == {"gpt-6.2-sol", "gpt-6-luna"}
     assert m.WHISPER_MODEL == "whisper-1"
     assert m.EMBEDDING_MODEL == "text-embedding-3-small"
     assert m.EMBEDDING_DIMENSION == 1536
@@ -74,7 +74,7 @@ def test_env_override_is_honoured(clean_models, monkeypatch):
     assert m.anthropic_request_options() == {"output_config": {"effort": "xhigh"}}
     assert m.OPENAI_MODEL == "gpt-5.6-nova"
     assert m.openai_reasoning_options("gpt-5.6-nova") == {"reasoning_effort": "low"}
-    assert m.openai_reasoning_options("gpt-6.1-sol") == {}  # no longer a configured model
+    assert m.openai_reasoning_options("gpt-6.2-sol") == {}  # no longer a configured model
     assert m.EMBEDDING_DIMENSION == 3072
     assert m.VEO_MODEL == "veo-3.1-generate-001"
     assert m.ANTHROPIC_MODEL_FAST == "claude-haiku-5-5"  # untouched
@@ -130,12 +130,15 @@ def test_openai_reasoning_options(clean_models):
 
 def test_estimate_cost(clean_models):
     m = clean_models
-    # 1M input at $2 + 1M cache reads at 10% + 1M cache writes at 125% + 1M output at $10
-    assert m.estimate_cost("claude-sonnet-5-5", 1_000_000, 1_000_000, 1_000_000, 1_000_000) == 2.0 + 0.2 + 2.5 + 10.0
+    # 1M input at $2 + 1M cache reads at 5% + 1M cache writes at 125% + 1M output at $10
+    for model in ("claude-sonnet-5-6", "claude-sonnet-5-5"):
+        assert m.estimate_cost(model, 1_000_000, 1_000_000, 1_000_000, 1_000_000) == pytest.approx(2.0 + 0.1 + 2.5 + 10.0)
+    assert m.estimate_cost("claude-opus-5-6", 1_000_000, 1_000_000, 1_000_000) == pytest.approx(4.0 + 20.0 + 0.2)
+    assert m.estimate_cost("claude-haiku-5-5", 0, 0, 1_000_000) == pytest.approx(0.01)  # the usual 10%
     assert m.estimate_cost("claude-haiku-4-5", 1000, 0) == 0.001  # kept for older usage rows
     assert m.estimate_cost(m.ANTHROPIC_MODEL_FAST, 1_000_000, 1_000_000) == 0.10 + 0.50
     assert m.estimate_cost("some-unknown-model", 1000, 1000) is None
-    # OpenAI rates per 1M tokens: gpt-6.1-sol $2 / $10, gpt-6-luna $0.1 / $0.5
+    # OpenAI rates per 1M tokens: gpt-6.2-sol $2 / $10, gpt-6-luna $0.1 / $0.5
     assert m.estimate_cost(m.OPENAI_MODEL, 1_000_000, 1_000_000) == 2.0 + 10.0
     assert m.estimate_cost(m.VIDEO_FRAMES_MODEL, 1_000_000, 1_000_000) == 0.1 + 0.5
 

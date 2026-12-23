@@ -21,7 +21,7 @@ tools and answers in the same chat.
 
 ## 📋 Overview
 
-GALL.AI (General AI) is a sophisticated multimodal agent system with telegram bot communication interface powered by advanced AI models like Claude Sonnet 5.5 and GPT-6.1. It provides a seamless interface for users to interact with AI capabilities through Telegram, supporting text, voice, images, documents, and more.
+GALL.AI (General AI) is a sophisticated multimodal agent system with telegram bot communication interface powered by advanced AI models like Claude Sonnet 5.6 and GPT-6.2. It provides a seamless interface for users to interact with AI capabilities through Telegram, supporting text, voice, images, documents, and more.
 
 ## ✨ Features
 
@@ -596,8 +596,8 @@ you, nothing is sent at all, and `/reminders` shows how many runs stayed quiet.
 ### 🔑 API Keys Required
 
 - Telegram Bot Token
-- Anthropic API Key (for Claude Sonnet 5.5 and Haiku 5.5)
-- OpenAI API Key (for GPT-6.1 / GPT-6, gpt-image, Whisper and embeddings)
+- Anthropic API Key (for Claude Sonnet 5.6 and Haiku 5.5)
+- OpenAI API Key (for GPT-6.2 / GPT-6, gpt-image, Whisper and embeddings)
 - ElevenLabs API Key (for voice synthesis)
 - Google API Key (for Gemini image generation) and a Google Cloud Agent Platform API key or service account (for Veo video)
 
@@ -693,11 +693,11 @@ The application is configured via environment variables in the `.env` file. Key 
 Every model name lives in `app/models.py` and can be overridden from `.env` (defaults in
 parentheses; see the commented block in `.env.example`):
 
-- `ANTHROPIC_MODEL` (`claude-sonnet-5-5`): agent loop, judge, final compile, the document fallbacks and
+- `ANTHROPIC_MODEL` (`claude-sonnet-5-6`): agent loop, judge, final compile, the document fallbacks and
   `describe_image`. `ANTHROPIC_EFFORT` (`high`) is sent as `output_config.effort` when deep reasoning is on.
 - `ANTHROPIC_MODEL_FAST` (`claude-haiku-5-5`): topic/summary, complexity classifier, quick answers, and the
   whole agent loop in the Fast preset (mode `speed`).
-- `OPENAI_MODEL` (`gpt-6.1-sol`): critique and the `describe_image` second opinion. `VIDEO_FRAMES_MODEL`
+- `OPENAI_MODEL` (`gpt-6.2-sol`): critique and the `describe_image` second opinion. `VIDEO_FRAMES_MODEL`
   (`gpt-6-luna`): video frame description. Both are reasoning models and get
   `OPENAI_REASONING_EFFORT` (`high`).
 - `WHISPER_MODEL` (`whisper-1`), `EMBEDDING_MODEL` (`text-embedding-3-small`, with

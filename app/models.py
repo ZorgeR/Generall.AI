@@ -33,18 +33,19 @@ def _env(name: str, default: str) -> str:
 # Anthropic - agent loop, judge, final compile (agents/main.py); document and
 # image description (bot/media.py)
 # ---------------------------------------------------------------------------
-ANTHROPIC_MODEL = _env("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+ANTHROPIC_MODEL = _env("ANTHROPIC_MODEL", "claude-sonnet-5-6")
 # Passed as ``output_config={"effort": ...}`` on every call to ANTHROPIC_MODEL.
-# Sonnet 5.5 accepts low | medium | high | xhigh | max. ANTHROPIC_EFFORT is the
+# Sonnet 5.6 accepts low | medium | high | xhigh | max (its own default is medium, so
+# the level is always sent). ANTHROPIC_EFFORT is the
 # level for the user's "thinking on" mode; ANTHROPIC_EFFORT_LIGHT for "thinking
 # off" and for internal calls (judge, image/document descriptions). Thinking is
-# adaptive in both cases: Sonnet 5.5 rejects ``thinking: disabled`` (400), and
+# adaptive in both cases: Sonnet 5.6 rejects ``thinking: disabled`` (400), and
 # Anthropic's guidance is to lower effort rather than turn thinking off.
 ANTHROPIC_EFFORT = _env("ANTHROPIC_EFFORT", "high")
 ANTHROPIC_EFFORT_LIGHT = _env("ANTHROPIC_EFFORT_LIGHT", "low")
 # max_tokens ceilings. There is no separate thinking budget any more: thinking
 # tokens count against max_tokens, so the ceiling must leave room for the
-# reasoning AND the answer (Sonnet 5.5 allows up to 128k). The agent loop always
+# reasoning AND the answer (Sonnet 5.6 allows up to 128k). The agent loop always
 # streams, which is what makes the large value safe: the SDK refuses roughly
 # > 21k tokens on non-streaming calls because they could exceed its 10-minute
 # request timeout.
@@ -66,7 +67,7 @@ ANTHROPIC_MAX_TOKENS_FAST_SHORT = int(_env("ANTHROPIC_MAX_TOKENS_FAST_SHORT", "2
 # OpenAI reasoning models - critique (agents/main.py) and GPT vision on photos
 # (bot/media.py); video frame description (bot/media.py)
 # ---------------------------------------------------------------------------
-OPENAI_MODEL = _env("OPENAI_MODEL", "gpt-6.1-sol")
+OPENAI_MODEL = _env("OPENAI_MODEL", "gpt-6.2-sol")
 VIDEO_FRAMES_MODEL = _env("VIDEO_FRAMES_MODEL", "gpt-6-luna")
 # ``reasoning_effort`` for both models above (low | medium | high). Reasoning
 # models reject ``temperature`` / ``top_p`` and take ``max_completion_tokens``
@@ -251,7 +252,7 @@ TTS_MODEL = _env("TTS_MODEL", "eleven_multilingual_v2")
 def anthropic_request_options(thinking: bool | None = None, *, effort: str | None = None) -> dict:
     """kwargs for ``messages.create`` / ``messages.stream`` on ANTHROPIC_MODEL.
 
-    Adaptive thinking is the thinking mode used on Sonnet 5.5 (a fixed
+    Adaptive thinking is the thinking mode used on Sonnet 5.6 (a fixed
     ``budget_tokens`` and ``disabled`` are rejected) and it runs whether the
     parameter is present or omitted, so the user's thinking switch selects
     *how much*:
@@ -308,8 +309,8 @@ SYSTEM_CACHE_TTL = _env("SYSTEM_CACHE_TTL", "1h")  # "5m" | "1h"
 # ---------------------------------------------------------------------------
 # Preserved thinking (agents/main.py). Since Sonnet 5.5 a thinking block is bound
 # to the conversation that produced it: if the system prompt, the tools or any
-# earlier message changed since, the API rejects the request (400) for accounts
-# created on or after 2026-08-31, or records the mismatch for older ones. The
+# earlier message changed since, the API rejects the request (400): on Sonnet 5.6 and
+# Opus 5.6 for every account, on the 5.5 models for some (always for newer ones). The
 # transcript is append-only so nothing should ever mismatch; this policy is the
 # safety net for what still slips through (sent with the beta below):
 #   drop_block - drop the stale blocks and answer anyway (default)
@@ -353,7 +354,8 @@ def anthropic_text(message) -> str:
 # other model gets them as a marked text block in the user message instead. Prefixes, so a
 # newer snapshot of the same family matches; Claude Sonnet 5 is not one of them.
 SYSTEM_MESSAGE_MODEL_PREFIXES = (
-    "claude-opus-5", "claude-opus-4-8", "claude-fable-5", "claude-mythos-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+    "claude-opus-5", "claude-opus-4-8", "claude-fable-5", "claude-mythos-5", "claude-sonnet-5-5", "claude-sonnet-5-6",
+    "claude-haiku-5-5",
 )
 
 
@@ -380,25 +382,36 @@ def openai_reasoning_options(model: str) -> dict:
 # ---------------------------------------------------------------------------
 # Pricing (USD per million tokens: input, output) for the token accounting shown
 # in the status summary and the admin /stats view. Cache reads cost 10% of the
-# input price, cache writes 125% (5-minute entries; the hourly system block is
+# input price (5% on the models in CACHE_READ_MULTIPLIERS), cache writes 125% (5-minute entries; the hourly system block is
 # written rarely). Unknown models get no cost estimate, only token counts.
 # OpenAI usage is recorded without a cache split (no cached-input rate is
 # configured), so its prompt tokens are all priced as input; reasoning tokens
 # are part of completion_tokens and priced as output.
 # ---------------------------------------------------------------------------
 MODEL_PRICES: dict[str, tuple[float, float]] = {
+    "claude-sonnet-5-6": (2.0, 10.0),
     "claude-sonnet-5-5": (2.0, 10.0),
     "claude-sonnet-5": (2.0, 10.0),
     "claude-sonnet-4-6": (3.0, 15.0),
     "claude-haiku-5-5": (0.10, 0.50),
     "claude-haiku-4-5": (1.0, 5.0),
+    "claude-opus-5-6": (4.0, 20.0),
+    "claude-opus-5-5": (4.0, 20.0),
     "claude-opus-5": (5.0, 25.0),
     "claude-opus-4-8": (5.0, 25.0),
     "claude-opus-4-7": (5.0, 25.0),
+    "gpt-6.2-sol": (2.0, 10.0),
     "gpt-6.1-sol": (2.0, 10.0),
     "gpt-6-luna": (0.1, 0.5),
 }
 CACHE_READ_MULTIPLIER = 0.1
+# Models whose cache reads are cheaper than that.
+CACHE_READ_MULTIPLIERS: dict[str, float] = {
+    "claude-sonnet-5-6": 0.05,
+    "claude-sonnet-5-5": 0.05,
+    "claude-opus-5-6": 0.05,
+    "claude-opus-5-5": 0.05,
+}
 CACHE_WRITE_MULTIPLIER = 1.25
 
 
@@ -410,7 +423,7 @@ def estimate_cost(model: str, input_tokens: int = 0, output_tokens: int = 0, cac
     price_in, price_out = prices
     return (
         input_tokens * price_in
-        + cache_read_tokens * price_in * CACHE_READ_MULTIPLIER
+        + cache_read_tokens * price_in * CACHE_READ_MULTIPLIERS.get(model, CACHE_READ_MULTIPLIER)
         + cache_write_tokens * price_in * CACHE_WRITE_MULTIPLIER
         + output_tokens * price_out
     ) / 1_000_000
