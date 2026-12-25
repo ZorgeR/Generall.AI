@@ -19,6 +19,8 @@ Callback data (checked most-specific first, as in the original):
     stats_unblock_<uid>       unblock <uid>
     stats_user_<uid>          per-user stats
     stats_back_main           aggregated stats
+
+"🎁 Add Bonus" and "🎟 Limit Resets" (``grant_*``) are handled in ``grants_ui``.
 """
 from __future__ import annotations
 
@@ -33,15 +35,16 @@ from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton
 
 from bot import stats_chart, stats_report
 from bot.auth import auth
+from bot.limits import get_quota
 from bot.ui import answer_md, edit_md, escape_markdown
-from stats import DEFAULT_ACTION_LIMIT, stats_tracker
+from stats import stats_tracker
 
 logger = logging.getLogger(__name__)
 
 router = Router(name="stats")
 
 USERS_PER_PAGE = 10
-LIMIT_PRESETS = [50, 100, 250, 500, 750, 1000]
+LIMIT_PRESETS = [50, 100, 250, 500, 750, 1000, 1500, 2000, 5000]
 NAME_TTL_SECONDS = 3600  # display names are cached: every view shows several
 
 _names: dict[str, tuple[float, str]] = {}
@@ -98,6 +101,8 @@ async def _main_view(bot: Bot) -> tuple[stats_report.StatsReport, dict[str, str]
         inline_keyboard=[[
             InlineKeyboardButton(text="👥 View Users", callback_data="stats_users_page_1"),
             InlineKeyboardButton(text="📈 Chart", callback_data="stats_chart_all"),
+        ], [
+            InlineKeyboardButton(text="🎟 Limit resets for everyone", callback_data="grant_resets_all"),
         ]]
     )
     return report, names, stats_report.render_main(report, names), reply_markup
@@ -240,21 +245,25 @@ async def show_user_stats(message: Message, bot: Bot, target_user_id: str) -> No
         report,
         display_name,
         blocked=is_blocked,
-        limit=stats_tracker.get_user_limit(target_user_id),
-        used=stats_tracker.get_user_action_count(target_user_id, days=30),
-        default_limit=DEFAULT_ACTION_LIMIT,
+        quota=await asyncio.to_thread(get_quota, target_user_id),
     )
 
-    # Build keyboard with block/unblock and set limit buttons
+    # Build keyboard with the limit controls and block/unblock
     block_btn = InlineKeyboardButton(
         text="✅ Unblock User" if is_blocked else "🚫 Block User",
         callback_data=f"stats_unblock_{target_user_id}" if is_blocked else f"stats_block_{target_user_id}",
     )
-    limit_btn = InlineKeyboardButton(text="⚙️ Set Limit", callback_data=f"stats_setlimit_{target_user_id}")
 
     reply_markup = InlineKeyboardMarkup(
         inline_keyboard=[
-            [block_btn, limit_btn],
+            [
+                InlineKeyboardButton(text="⚙️ Set Limit", callback_data=f"stats_setlimit_{target_user_id}"),
+                InlineKeyboardButton(text="🎁 Add Bonus", callback_data=f"grant_bonus_{target_user_id}"),
+            ],
+            [
+                InlineKeyboardButton(text="🎟 Limit Resets", callback_data=f"grant_resets_{target_user_id}"),
+                block_btn,
+            ],
             [
                 InlineKeyboardButton(text="📈 Chart", callback_data=f"stats_chart_{target_user_id}"),
                 InlineKeyboardButton(text="⬅️ Back to Users", callback_data="stats_users_page_1"),
@@ -267,31 +276,18 @@ async def show_user_stats(message: Message, bot: Bot, target_user_id: str) -> No
 async def show_set_limit(message: Message, bot: Bot, target_user_id: str) -> None:
     """Show limit preset buttons for a user"""
     display_name = await get_telegram_user_display_name(bot, target_user_id)
-    current_limit = stats_tracker.get_user_limit(target_user_id)
-    used = stats_tracker.get_user_action_count(target_user_id, days=30)
-
-    if current_limit is not None and current_limit > 0:
-        limit_text = f"{current_limit:,}"
-    elif current_limit == 0:
-        limit_text = "Unlimited"
-    else:
-        limit_text = f"{DEFAULT_ACTION_LIMIT} (default)"
+    quota = await asyncio.to_thread(get_quota, target_user_id)
+    limit_text = f"{quota.limit:,}" + (" (default)" if quota.is_default else "") if quota.limit else "Unlimited"
 
     text = f"⚙️ *Set Action Limit: {escape_markdown(display_name)}*\n\n"
     text += f"Current limit: *{limit_text}*\n"
-    text += f"Used (30d): *{used:,}* actions\n\n"
+    text += f"Used (30d): *{quota.used:,}* actions\n\n"
     text += "Select new monthly limit:"
 
+    presets = [InlineKeyboardButton(text=str(p), callback_data=f"stats_limit_{target_user_id}_{p}") for p in LIMIT_PRESETS]
     reply_markup = InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(text=str(p), callback_data=f"stats_limit_{target_user_id}_{p}")
-                for p in LIMIT_PRESETS[:3]
-            ],
-            [
-                InlineKeyboardButton(text=str(p), callback_data=f"stats_limit_{target_user_id}_{p}")
-                for p in LIMIT_PRESETS[3:]
-            ],
+            *(presets[i:i + 3] for i in range(0, len(presets), 3)),
             [InlineKeyboardButton(text="♾ Unlimited", callback_data=f"stats_limit_{target_user_id}_0")],
             [InlineKeyboardButton(text="⬅️ Back", callback_data=f"stats_user_{target_user_id}")],
         ]

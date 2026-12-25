@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from bot import stats_report as sr
+from bot.limits import Quota, ResetTickets
 
 
 @pytest.fixture
@@ -141,14 +142,20 @@ def test_render_main(tracker):
 
 def test_render_user_and_empty_database(tracker):
     _seed(tracker)
-    text = sr.render_user(sr.collect("2"), "Bob_*", blocked=True, limit=None, used=37, default_limit=50)
+    text = sr.render_user(sr.collect("2"), "Bob_*", blocked=True, quota=Quota(37, 50, is_default=True))
     assert "👤 *Bob\\_\\**" in text and "🚫 *Blocked*" in text and "last seen 2d ago" in text
     assert "Quota `███████░░░` 37/50 (default)" in text
     assert "Active users" not in text and "Top spenders" not in text
     assert all(len(line) <= sr.LINE_WIDTH for line in _code_lines(text))
-    assert "♾ unlimited" in sr.render_user(sr.collect("2"), "Bob", blocked=False, limit=0, used=3, default_limit=50)
+    assert "♾ unlimited" in sr.render_user(sr.collect("2"), "Bob", blocked=False, quota=Quota(3, None))
 
-    empty = sr.render_user(sr.collect("nobody"), "Nobody", blocked=False, limit=10, used=0, default_limit=50)
+    over = sr.render_user(sr.collect("2"), "Bob", blocked=False, quota=Quota(60, 50))
+    assert "60/50 · ⛔ limit reached" in over and "Bonus" not in over and "Limit resets" not in over
+    gifts = sr.render_user(sr.collect("2"), "Bob", blocked=False, quota=Quota(
+        50, 50, bonus_left=150, bonus_total=250, tickets=(ResetTickets(2, None), ResetTickets(1, None))))
+    assert "50/50 · using the bonus\n🎁 Bonus 150 of 250 left · 🎟 Limit resets 3" in gifts
+
+    empty = sr.render_user(sr.collect("nobody"), "Nobody", blocked=False, quota=Quota(0, 10))
     assert "last seen never" in empty and "none in 30 days" in empty and "no usage recorded" in empty
 
 

@@ -5,6 +5,7 @@ from aiogram import Router
 
 from bot.handlers import (
     commands,
+    grants_ui,
     mcp_ui,
     messages,
     profile_ui,
@@ -30,6 +31,7 @@ def build_root_router() -> Router:
     admin.callback_query.middleware(AuthMiddleware(require_admin=True))
     admin.include_router(commands.admin_router)
     admin.include_router(stats_ui.router)
+    admin.include_router(grants_ui.router)  # bonus and limit resets, grant_ buttons
     root.include_router(admin)
 
     ui = Router(name="ui")

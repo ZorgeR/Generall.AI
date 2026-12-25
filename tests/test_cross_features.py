@@ -444,6 +444,13 @@ ROUTING = {
     "voice_rachel": "commands.voice_button",
     "stats_back_main": "stats_ui.stats_button",
     "usage_refresh": "usage_ui.usage_button",
+    "usage_show": "usage_ui.usage_button",
+    "usage_reset": "usage_ui.usage_button",
+    "usage_resetyes_2": "usage_ui.usage_button",
+    "grant_bonus_42": "grants_ui.grant_button",
+    "grant_resets_all": "grants_ui.grant_button",
+    "grant_give_0123abcd_250": "grants_ui.grant_button",
+    "grant_send_0123abcd": "grants_ui.grant_button",
     "profile_refresh": "profile_ui.profile_button",
     "profile_clear_yes": "profile_ui.profile_button",
     "mcp_toggle_github": "mcp_ui.mcp_button",
@@ -521,7 +528,8 @@ def test_every_callback_family_reaches_its_own_handler(tmp_path):
 # ---- message routing ----------------------------------------------------------------------
 # scenario -> (message spec, first handler in router order). "pending": the chat has a pending
 # ✏️ Edit text (reminders_ui._pending_edits), whose handler sits on the ui router before chat. "login": the
-# chat has a pending MCP sign-in (oauth_flow), so a pasted loopback callback URL goes to mcp_ui.
+# chat has a pending MCP sign-in (oauth_flow), so a pasted loopback callback URL goes to mcp_ui. "form": the
+# admin's limit-reset form in that chat waits for a text (grants_ui on the admin router, before ui and chat).
 MESSAGE_ROUTING = {
     "plain text": ({"text": "hello"}, "messages.on_text"),
     "text while an edit is pending": ({"text": "call mom", "pending": True}, "reminders_ui.reminder_edit_text"),
@@ -535,6 +543,9 @@ MESSAGE_ROUTING = {
     "pasted sign-in URL without a pending sign-in": (
         {"text": "http://localhost:8765/oauth/callback?code=c&state=s"}, "messages.on_text"),
     "plain text while a sign-in is pending": ({"text": "hello", "login": True}, "messages.on_text"),
+    "text while the admin's form waits": ({"text": "Happy New Year!", "form": 42}, "grants_ui.form_text"),
+    "someone else's text while the admin's form waits": ({"text": "hello", "form": 7}, "messages.on_text"),
+    "a command while the admin's form waits": ({"text": "/cancel", "form": 42}, "messages.cancel_command"),
     "a forum topic created": ({"topic_created": "Travel plans"}, "messages.on_topic_service"),
     "a forum topic renamed": ({"topic_edited": "Trips"}, "messages.on_topic_service"),
 }
@@ -550,7 +561,7 @@ def test_every_message_kind_reaches_its_own_handler(tmp_path):
         "from types import SimpleNamespace\n"
         "from aiogram.types import Chat, ForumTopicCreated, ForumTopicEdited, Location, Message, PhotoSize, User\n"
         "from bot import oauth_flow\n"
-        "from bot.handlers import build_root_router, reminders_ui\n"
+        "from bot.handlers import build_root_router, grants_ui, reminders_ui\n"
         "root = build_root_router()\n"
         "def walk(r):\n"
         "    for h in r.message.handlers:\n"
@@ -564,6 +575,10 @@ def test_every_message_kind_reaches_its_own_handler(tmp_path):
         "    oauth_flow.reset()\n"
         "    if spec.get('login'):\n"
         "        oauth_flow.register('s', '42', 'notion')\n"
+        "    grants_ui.reset()\n"
+        "    if spec.get('form'):\n"
+        "        grants_ui._form = grants_ui.Form(chat_id=spec['form'], audience='all', users=['1'])\n"
+        "        grants_ui._form.wait_for('text')\n"
         "    if spec.get('pending'):\n"
         "        reminders_ui._pending_edits['42'] = ('abcd1234', time.monotonic() + 60)\n"
         "    extra = {}\n"

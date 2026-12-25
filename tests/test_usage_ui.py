@@ -12,6 +12,7 @@ from aiogram.types import Chat, Message
 
 from bot import stats_report as sr
 from bot.handlers import usage_ui
+from bot.limits import Quota
 from reminders_store import RemindersStore
 
 USER = "42"
@@ -114,8 +115,8 @@ def _summary(**over):
     return base
 
 
-def _view(summary=None, *, used=37, limit=50, reminders=2, files=14, size=3_355_443):
-    return usage_ui.UsageView(summary or _summary(), used, limit, reminders, {"files": files, "bytes": size},
+def _view(summary=None, *, used=37, limit=50, reminders=2, files=14, size=3_355_443, **quota):
+    return usage_ui.UsageView(summary or _summary(), Quota(used, limit, **quota), reminders, {"files": files, "bytes": size},
                               datetime(2026, 10, 17, 14, 5, tzinfo=timezone.utc))
 
 
@@ -144,7 +145,8 @@ def test_render_edge_values_stay_within_the_line_width():
                     api_calls=5_000_000, input_tokens=9_876_543_210, output_tokens=123_456_789,
                     cache_read_tokens=98_765_432_100, cache_write_tokens=12_345_678_900, cost_usd=123_456.789)
     for view in (
-        _view(huge, used=9_999, limit=10_000, reminders=1_234, files=1_234_567, size=1_234_567_890_123),
+        _view(huge, used=9_999, limit=10_000, reminders=1_234, files=1_234_567, size=1_234_567_890_123,
+              bonus_left=1_234_567, bonus_total=2_000_000),
         _view(huge, used=0, limit=None),
         _view(_summary(api_calls=0, cost_usd=0, input_tokens=0, output_tokens=0, cache_read_tokens=0, actions=0),
               used=0, limit=None, reminders=0, files=0, size=0),
@@ -189,7 +191,7 @@ def wired(monkeypatch, tmp_path):
     """Fake stats, a reminders store under tmp_path, a 37/50 quota; returns the fake tracker."""
     fake = FakeTracker(_summary())
     monkeypatch.setattr(usage_ui, "_tracker", lambda: fake)
-    monkeypatch.setattr(usage_ui, "check_user_limits", lambda uid: (True, 37, 50))
+    monkeypatch.setattr(usage_ui, "get_quota", lambda uid: Quota(37, 50))
     store = RemindersStore(base_dir=tmp_path)
     monkeypatch.setattr(usage_ui, "reminders_store", store)
     return fake, store
@@ -232,7 +234,7 @@ async def test_usage_command_answers_with_the_report_and_a_refresh_button(wired)
 
 
 async def test_unlimited_users_see_the_word_and_their_action_count(wired, monkeypatch):
-    monkeypatch.setattr(usage_ui, "check_user_limits", lambda uid: (True, 0, None))  # admin / limit 0
+    monkeypatch.setattr(usage_ui, "get_quota", lambda uid: Quota(0, None))  # admin / limit 0
     message = make_message()
     await usage_ui.usage_command(message, user_id=USER)
     assert _block_lines(message.answer.await_args.args[0])[0] == "Actions 37 · unlimited"
@@ -280,7 +282,7 @@ async def test_a_failing_collection_is_not_a_dead_end(wired, monkeypatch):
     def boom(uid):
         raise RuntimeError("database is locked")
 
-    monkeypatch.setattr(usage_ui, "check_user_limits", boom)
+    monkeypatch.setattr(usage_ui, "get_quota", boom)
     message = make_message()
     await usage_ui.usage_command(message, user_id=USER)
     text, kw = message.answer.await_args.args[0], message.answer.await_args.kwargs

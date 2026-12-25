@@ -352,7 +352,7 @@ system prompt says "Do not send messages to the user yourself unless the task ex
 
 **Quota and stats.** `execute_tool` writes one `stats_events` row via
 `stats_tracker.track_tool_used(user_id, tool_name)` before dispatch (`agents/main.py:269-270`), even
-for an unknown name; `get_user_action_count` counts **every** row (`app/stats.py:462-470`), so one
+for an unknown name; `StatsTracker.get_quota` counts **every** row, so one
 image tool call = one of the default 50 actions per 30 days regardless of `variants`. The quota is
 checked once per incoming message in `AuthMiddleware`, never mid-turn. Token/cost accounting
 (`bot/agent_runner.py:67-84`) only walks Anthropic `usage` objects, and `estimate_cost` returns `None`

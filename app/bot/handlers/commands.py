@@ -34,7 +34,7 @@ COMMANDS: tuple[tuple[str, str], ...] = (
     ("start", "Welcome and a few things to try"),
     ("help", "What I can do, the commands and example prompts"),
     ("settings", "How I work: fast / balanced / deep, memory, replies, images, browser"),
-    ("usage", "Your usage over the last 30 days"),
+    ("usage", "Your limit, bonus, limit resets and usage over the last 30 days"),
     ("reminders", "Your reminders and scheduled tasks"),
     ("profile", "What I remember about you"),
     ("timezone", "Set your time zone, e.g. /timezone Europe/Berlin"),
