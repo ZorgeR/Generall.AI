@@ -84,7 +84,60 @@ class StatsTracker:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_user_ts ON usage_events(user_id, timestamp)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(timestamp)")
+            self._init_grants(conn)
             conn.commit()
+
+    @staticmethod
+    def _init_grants(conn: sqlite3.Connection) -> None:
+        """What the admin gives users on top of the action limit: bonuses and limit resets."""
+        # The bonus that paid for an event; NULL = it counts against the limit. Added to existing databases.
+        if "bonus_id" not in {row["name"] for row in conn.execute("PRAGMA table_info(stats_events)")}:
+            conn.execute("ALTER TABLE stats_events ADD COLUMN bonus_id INTEGER")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS limit_bonuses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                amount INTEGER NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_bonus_user ON limit_bonuses(user_id)")
+        # One admin action ("2 resets for everyone until Jan 7") and the notification text that goes with it
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS reset_campaigns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                audience TEXT NOT NULL,
+                resets INTEGER NOT NULL,
+                expires_at TEXT,
+                text TEXT NOT NULL,
+                entities TEXT NOT NULL,
+                report_chat_id INTEGER NOT NULL,
+                report_message_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        # A user's share of a campaign, and whether they were told (the outbox of bot/broadcast.py)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS reset_tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                campaign_id INTEGER NOT NULL,
+                user_id TEXT NOT NULL,
+                resets INTEGER NOT NULL,
+                used INTEGER NOT NULL DEFAULT 0,
+                expires_at TEXT,
+                notice TEXT NOT NULL DEFAULT 'pending'
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ticket_user ON reset_tickets(user_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ticket_campaign ON reset_tickets(campaign_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ticket_notice ON reset_tickets(notice)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS limit_resets (
+                user_id TEXT PRIMARY KEY,
+                reset_at TEXT NOT NULL
+            )
+        """)
     
     @contextmanager
     def _get_connection(self):
@@ -562,27 +615,170 @@ class StatsTracker:
             )
             conn.commit()
     
-    def get_user_limit(self, user_id: str) -> Optional[int]:
-        """Get user's action limit. Returns None if no row exists."""
+    def _quota_start(self, conn: sqlite3.Connection, user_id: str, days: int) -> str:
+        """Since when events count against the limit: ``days`` ago, or the last limit reset if that is later."""
+        cutoff = self._get_cutoff_timestamp(days)
+        row = conn.execute("SELECT reset_at FROM limit_resets WHERE user_id = ?", (user_id,)).fetchone()
+        return max(cutoff, row["reset_at"]) if row else cutoff
+
+    @staticmethod
+    def _count_quota(conn: sqlite3.Connection, user_id: str, start: str) -> int:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM stats_events WHERE user_id = ? AND timestamp >= ? AND bonus_id IS NULL",
+            (user_id, start),
+        ).fetchone()["n"]
+
+    def get_quota(self, user_id: str, days: int = 30) -> Dict[str, Any]:
+        """Where a user stands against their action limit.
+
+        ``limit`` (None = no row, the default applies; 0 = unlimited), ``used`` = the events that count
+        (every event of the last ``days`` days since the last limit reset, without those a bonus paid
+        for), ``bonus_left`` / ``bonus_total`` over the bonuses that are not used up, ``tickets`` =
+        the limit resets that can still be used, ``[{"left", "expires_at"}]``, soonest expiry first.
+
+        Events over the limit are charged to the user's bonuses here, before anything is read, so
+        whoever asks sees settled numbers.
+        """
+        uid = str(user_id)
         with self._get_connection() as conn:
-            cursor = conn.execute(
-                "SELECT action_limit FROM user_limits WHERE user_id = ?",
-                (user_id,)
-            )
-            row = cursor.fetchone()
-            if row is None:
-                return None
-            return row["action_limit"]
-    
-    def get_user_action_count(self, user_id: str, days: int = 30) -> int:
-        """Count all events for a user in the specified time period"""
+            row = conn.execute("SELECT action_limit FROM user_limits WHERE user_id = ?", (uid,)).fetchone()
+            limit = row["action_limit"] if row else None
+            start = self._quota_start(conn, uid, days)
+            used = self._count_quota(conn, uid, start)
+            cap = DEFAULT_ACTION_LIMIT if limit is None else limit
+            bonuses = conn.execute(
+                "SELECT amount, used FROM limit_bonuses WHERE user_id = ? AND used < amount", (uid,)).fetchall()
+            if bonuses and cap and used > cap:
+                used = self._charge_bonuses(conn, uid, start, cap)
+                bonuses = conn.execute(
+                    "SELECT amount, used FROM limit_bonuses WHERE user_id = ? AND used < amount", (uid,)).fetchall()
+            tickets = conn.execute(
+                "SELECT resets - used AS remaining, expires_at FROM reset_tickets WHERE user_id = ? AND used < resets "
+                "AND (expires_at IS NULL OR expires_at > ?) ORDER BY expires_at IS NULL, expires_at, id",
+                (uid, self._get_timestamp()),
+            ).fetchall()
+        return {
+            "limit": limit,
+            "used": used,
+            "bonus_left": sum(b["amount"] - b["used"] for b in bonuses),
+            "bonus_total": sum(b["amount"] for b in bonuses),
+            "tickets": [{"left": t["remaining"], "expires_at": t["expires_at"]} for t in tickets],
+        }
+
+    def _charge_bonuses(self, conn: sqlite3.Connection, user_id: str, start: str, cap: int) -> int:
+        """Let the user's bonuses (oldest first) pay for the newest events over ``cap``; returns what
+        still counts against the limit. A bonus never pays for events from before it was given: the
+        user gets all of it, however far over the limit they were."""
+        conn.execute("BEGIN IMMEDIATE")  # counted again under the write lock: two checks never charge twice
+        used = self._count_quota(conn, user_id, start)
+        for bonus in conn.execute(
+            "SELECT id, amount - used AS remaining, created_at FROM limit_bonuses "
+            "WHERE user_id = ? AND used < amount ORDER BY id", (user_id,),
+        ).fetchall():
+            if used <= cap:
+                break
+            paid = conn.execute(
+                "UPDATE stats_events SET bonus_id = ? WHERE id IN (SELECT id FROM stats_events WHERE user_id = ? "
+                "AND timestamp >= ? AND bonus_id IS NULL ORDER BY id DESC LIMIT ?)",
+                (bonus["id"], user_id, max(start, bonus["created_at"]), min(used - cap, bonus["remaining"])),
+            ).rowcount
+            conn.execute("UPDATE limit_bonuses SET used = used + ? WHERE id = ?", (paid, bonus["id"]))
+            used -= paid
+        conn.commit()
+        return used
+
+    def add_bonus(self, user_id: str, amount: int) -> None:
+        """Give a user ``amount`` extra actions, used once their limit is used up; they do not expire."""
         with self._get_connection() as conn:
-            cutoff = self._get_cutoff_timestamp(days)
-            cursor = conn.execute(
-                "SELECT COUNT(*) as count FROM stats_events WHERE user_id = ? AND timestamp >= ?",
-                (user_id, cutoff)
+            conn.execute("INSERT INTO limit_bonuses (user_id, amount, created_at) VALUES (?, ?, ?)",
+                         (str(user_id), int(amount), self._get_timestamp()))
+            conn.commit()
+
+    def use_reset(self, user_id: str, expected_left: int, days: int = 30) -> bool:
+        """Spend one limit reset (the one that expires first): earlier events stop counting.
+
+        False, with nothing spent, when the user has not exactly ``expected_left`` of them (the button
+        was pressed twice, or one expired meanwhile) or no action counts against the limit.
+        """
+        uid = str(user_id)
+        now = self._get_timestamp()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            tickets = conn.execute(
+                "SELECT id, resets - used AS remaining FROM reset_tickets WHERE user_id = ? AND used < resets "
+                "AND (expires_at IS NULL OR expires_at > ?) ORDER BY expires_at IS NULL, expires_at, id", (uid, now),
+            ).fetchall()
+            left = sum(t["remaining"] for t in tickets)
+            if not left or left != expected_left or not self._count_quota(conn, uid, self._quota_start(conn, uid, days)):
+                return False  # closing the connection rolls back
+            conn.execute("UPDATE reset_tickets SET used = used + 1 WHERE id = ?", (tickets[0]["id"],))
+            conn.execute("INSERT INTO limit_resets (user_id, reset_at) VALUES (?, ?) "
+                         "ON CONFLICT(user_id) DO UPDATE SET reset_at = excluded.reset_at", (uid, now))
+            conn.commit()
+        return True
+
+    def get_known_users(self) -> Dict[str, Optional[int]]:
+        """Everyone who ever used the bot or has a limit row: ``{user_id: limit or None}``."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT u.user_id, l.action_limit FROM (SELECT user_id FROM stats_events UNION "
+                "SELECT user_id FROM user_limits) u LEFT JOIN user_limits l ON l.user_id = u.user_id",
+            ).fetchall()
+        return {r["user_id"]: r["action_limit"] for r in rows}
+
+    # ---- limit resets given by the admin, and their notifications (bot/broadcast.py) ----
+    def create_reset_campaign(self, user_ids: List[str], *, audience: str, resets: int, expires_at: Optional[str],
+                              text: str, entities: List[Dict[str, Any]], report_chat_id: int,
+                              report_message_id: int) -> int:
+        """Give every user ``resets`` limit resets and queue their notifications, all or nothing.
+
+        ``audience`` is ``all`` or the one user's id; ``text`` + ``entities`` is the admin's message;
+        the report message is the admin's progress line. Returns the campaign id."""
+        with self._get_connection() as conn:
+            campaign_id = conn.execute(
+                "INSERT INTO reset_campaigns (audience, resets, expires_at, text, entities, report_chat_id, "
+                "report_message_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (audience, int(resets), expires_at, text, json.dumps(entities), int(report_chat_id),
+                 int(report_message_id), self._get_timestamp()),
+            ).lastrowid
+            conn.executemany(
+                "INSERT INTO reset_tickets (campaign_id, user_id, resets, expires_at) VALUES (?, ?, ?, ?)",
+                [(campaign_id, str(uid), int(resets), expires_at) for uid in user_ids],
             )
-            return cursor.fetchone()["count"]
+            conn.commit()
+        return int(campaign_id)
+
+    def next_reset_notice(self) -> Optional[Dict[str, Any]]:
+        """The next user to be told about their limit resets (oldest campaign first), or None."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT t.id, t.campaign_id, t.user_id, t.resets, t.expires_at, c.text, c.entities "
+                "FROM reset_tickets t JOIN reset_campaigns c ON c.id = t.campaign_id "
+                "WHERE t.notice = 'pending' ORDER BY t.id LIMIT 1",
+            ).fetchone()
+        return {**dict(row), "entities": json.loads(row["entities"])} if row else None
+
+    def set_reset_notice(self, ticket_id: int, notice: str) -> None:
+        """Record how telling a user went: sent, blocked (the user blocked the bot) or failed."""
+        with self._get_connection() as conn:
+            conn.execute("UPDATE reset_tickets SET notice = ? WHERE id = ?", (notice, int(ticket_id)))
+            conn.commit()
+
+    def get_reset_campaign(self, campaign_id: int) -> Dict[str, Any]:
+        """A campaign and how many of its notifications are pending / sent / blocked / failed."""
+        with self._get_connection() as conn:
+            campaign = dict(conn.execute("SELECT * FROM reset_campaigns WHERE id = ?", (campaign_id,)).fetchone())
+            counts = conn.execute(
+                "SELECT notice, COUNT(*) AS n FROM reset_tickets WHERE campaign_id = ? GROUP BY notice", (campaign_id,),
+            ).fetchall()
+        campaign.update({"pending": 0, "sent": 0, "blocked": 0, "failed": 0})
+        campaign.update({r["notice"]: r["n"] for r in counts})
+        return campaign
+
+    def last_campaign_to_all(self) -> Optional[str]:
+        """When limit resets last went to everyone (ISO), or None."""
+        with self._get_connection() as conn:
+            return conn.execute("SELECT MAX(created_at) AS at FROM reset_campaigns WHERE audience = 'all'").fetchone()["at"]
 
     # ---- the user's own /usage view (bot/handlers/usage_ui.py) ---------------
     def get_user_usage_summary(self, user_id: str, days: int = 30, *, daily_days: int = 7) -> Dict[str, Any]:

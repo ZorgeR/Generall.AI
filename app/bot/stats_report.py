@@ -14,6 +14,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from bot.limits import Quota
 
 DAYS = 30
 LINE_WIDTH = 32  # monospace characters per line that fit a phone screen without wrapping
@@ -320,22 +324,27 @@ def render_main(r: StatsReport, names: dict[str, str] | None = None) -> str:
     ])
 
 
-def render_user(r: StatsReport, display_name: str, *, blocked: bool, limit: int | None, used: int,
-                default_limit: int) -> str:
-    """Per-user view, legacy Markdown. ``limit``: None = no row (default applies), 0 = unlimited."""
+def render_user(r: StatsReport, display_name: str, *, blocked: bool, quota: Quota) -> str:
+    """Per-user view, legacy Markdown."""
     status = "🚫 *Blocked*" if blocked else "✅ Active"
     header = [
         f"👤 *{_md(display_name)}* · `{r.user_id}`",
         f"{status} · last seen {fmt_ago(r.all_time.get('last_seen'), r.generated_at)}",
     ]
-    if limit == 0:
+    if not quota.limit:
         header.append("Quota: ♾ unlimited")
     else:
-        cap = limit if limit else default_limit
-        note = "" if limit else " (default)"
-        if used >= cap:
-            note += " · ⛔ limit reached"
-        header.append(f"Quota `{meter(used, cap)}` {fmt_int(used)}/{fmt_int(cap)}{note}")
+        note = " (default)" if quota.is_default else ""
+        if quota.used >= quota.limit:
+            note += " · using the bonus" if quota.allowed else " · ⛔ limit reached"
+        header.append(f"Quota `{meter(quota.used, quota.limit)}` {fmt_int(quota.used)}/{fmt_int(quota.limit)}{note}")
+    extras = []
+    if quota.bonus_left:
+        extras.append(f"🎁 Bonus {fmt_int(quota.bonus_left)} of {fmt_int(quota.bonus_total)} left")
+    if quota.resets:
+        extras.append(f"🎟 Limit resets {fmt_int(quota.resets)}")
+    if extras:
+        header.append(" · ".join(extras))
     return _join([
         header, _period_section(r), _activity_section(r), _messages_section(r), _tools_section(r),
         _tokens_section(r), _all_time_section(r),

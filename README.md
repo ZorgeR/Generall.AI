@@ -86,7 +86,10 @@ GALL.AI (General AI) is a sophisticated multimodal agent system with telegram bo
 - **🔌 MCP servers**: connect your own Model Context Protocol tool servers with `/mcp` (a token, or a one-tap OAuth sign-in for Notion, Linear, Sentry, …) and the agent uses their tools
 - **❓ /help and a command menu**: `/help` lists what the bot can do, the commands and example prompts; the commands
   show up in Telegram's "/" menu
-- **📊 /usage**: your own usage for the last 30 days (actions, tokens, estimated cost, reminders, workspace size)
+- **📊 /usage**: your limit, bonus actions, limit resets and usage for the last 30 days (actions, tokens, estimated
+  cost, reminders, workspace size)
+- **🎁 Bonuses and limit resets**: the admin gives a user extra actions, or one user or everyone limit resets with a
+  message and an expiry date; users are notified and use a reset when they want
 - **🔌 Advanced Agent Architecture**: Powered by a modular agent system with specialized tools for different tasks
 - **🔍 Web Search**: Search the web for up-to-date information using multiple providers (Perplexity, Tavily)
 - **🧩 Reasoning Systems**: Multiple stages of reasoning with critique and judge mechanisms
@@ -397,7 +400,27 @@ judge rounds, personality prompt, image variants). `/usage` hints at Fast when c
 `/help` lists what the bot can do, every command with a one-line description, a few tips and example
 prompts; the same commands appear in Telegram's "/" menu. `/usage` shows your own last 30 days:
 actions against your quota, requests, answers, tool calls, tokens in/out with the cached share, the
-estimated cost and a 7-day cost sparkline, active reminders and the size of your workspace.
+estimated cost and a 7-day cost sparkline, active reminders and the size of your workspace. It also shows
+your bonus actions and limit resets, and **🎟 Use a limit reset** starts your count over.
+
+### 🎁 Bonuses and limit resets (admin)
+
+In `/stats` → a user:
+
+- **⚙️ Set Limit**: 50 to 5000 actions per 30 days, or unlimited
+- **🎁 Add Bonus**: +100, +250, +500 or +1000 extra actions. They are used once the limit is used up, do not
+  expire, and the user is told at once
+- **🎟 Limit Resets**: 1, 2, 3 or 5 resets for this user
+
+`/stats` → **🎟 Limit resets for everyone** gives them to every user with a limit, e.g. for New Year. You choose how
+many, until when (7 to 90 days, your own date, or no expiry) and write the message; users get it exactly as you
+wrote it, with the number of resets and the date (in their own time zone) below. You see a preview and confirm
+before anything is given, then a report of who was notified.
+
+Telegram allows a bot about 30 bulk messages per second
+([Bots FAQ](https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this)). The bot sends them
+one by one, at most 20 per second (100 users: about 5 seconds), waits when Telegram says so, skips users who
+blocked it, and goes on after a restart.
 
 ### 🧠 Memory layers and their settings
 
@@ -782,7 +805,7 @@ parentheses; see the commented block in `.env.example`):
 4. Use `/settings` to pick a preset (Fast / Balanced / Deep) and customize the bot's behavior
 5. Use `/timezone` (or share your location) so times and reminders are in your local time; `/reminders` to
    manage reminders and scheduled tasks (push, edit, snooze), `/profile` to see what the bot remembers about
-   you, `/usage` for your last 30 days, `/mcp` to connect tool servers, `/sandbox` to see, keep open or close
+   you, `/usage` for your limit, bonus, limit resets and last 30 days, `/mcp` to connect tool servers, `/sandbox` to see, keep open or close
    your sandbox and browser and to forget the browser logins
 6. Keep writing while the agent works: it reads your new messages at its next step. Use `/cancel` to stop the
    task that is running and clear your queue (unread messages and background tasks included); 🛑 Stop under the
@@ -797,7 +820,8 @@ parentheses; see the commented block in `.env.example`):
    🔁 Retry button; rate limits, overloads and connection errors are retried automatically before that.
 9. Admins see token usage and estimated cost per user and in total in `/stats`: a dashboard image
    (messages per day by type, cost per day, top tools, top spenders or a user's hours of activity) and
-   a compact text view with bars, a daily sparkline and changes against the previous 30 days.
+   a compact text view with bars, a daily sparkline and changes against the previous 30 days. A user's page
+   there sets the limit, gives a bonus or limit resets, and blocks the user.
 
 ### ⏳ Queues and isolation
 

@@ -8,7 +8,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 
-from bot import background, oauth_flow, oauth_web, runtime, widgets
+from bot import background, broadcast, oauth_flow, oauth_web, runtime, widgets
 from bot.auth import auth
 from bot.config import config
 from bot.handlers import build_root_router, sandbox_ui
@@ -60,6 +60,7 @@ async def on_startup(bot: Bot) -> None:
     runtime.background_tasks.append(asyncio.create_task(refresh_admin_servers(), name="mcp-admin-refresh"))
     # The callback page of MCP sign-ins (only with PUBLIC_BASE_URL; a bind failure is logged, never fatal).
     runtime.background_tasks.append(asyncio.create_task(oauth_web.serve(), name="oauth-web"))
+    broadcast.kick(bot)  # notifications a restart interrupted
     await start_sandbox_sessions(bot)
     await register_commands(bot)
     # Does the Bot API server know sendWidget (10.4)? Without it the widget tools are not offered.

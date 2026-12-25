@@ -53,7 +53,9 @@ message window and `inbox.combine`; `test_mode.py`: what the agent reads before 
 `test_background_tasks.py`: the background host, notifications and notification turns; `test_live_turn_loop.py`:
 injection at tool boundaries and the background watcher in the agent loop; `test_task_tools.py`;
 `test_transcript_live_turn.py`: tool-result messages with injected blocks, system notices), Telegram widgets (`test_widgets.py`: the size and profile checks, the registry outside the
-workspace, send / update / list, widget queries becoming agent turns, the dispatcher middleware), and how these features meet
+workspace, send / update / list, widget queries becoming agent turns, the dispatcher middleware), bonus actions and limit
+resets (`test_limit_grants.py`: the quota on a real SQLite file, the paced sender with 429s / blocked users / restarts, the
+admin's form, the user's side), and how these features meet
 (`tests/test_cross_features.py`).
 `tests/conftest.py` sets `MESSAGE_WINDOW_SECONDS=0` for the whole run (handlers queue or inject at once); the
 window's tests turn it on with `monkeypatch.setattr(messages, "MESSAGE_WINDOW", …)`.
@@ -163,7 +165,13 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
     streaming.py            throttled draft streaming (rich drafts + <tg-thinking> block, plain draft fallback);
                             draft_id = Job.id with Telegram's Stop (can_stop), follow-ups block hidden, partial_text()
     auth.py                 AuthStore (`auth` singleton): allow/block lists + invite codes in data/userlist.json
-    limits.py               check_user_limits() (rolling 30-day action quota via stats.db)
+    limits.py               get_quota(user_id) → Quota (used, limit, bonus_left, tickets, allowed, can_reset), check_user_limits()
+                            (allowed, used, limit), limit_reached_text (rolling 30-day action quota via stats.db)
+    broadcast.py            the one sender of bulk notifications (limit resets) and deliver() for a single one (bonus): one
+                            message at a time, PER_SECOND 20 (Telegram: ~30 bulk messages/s per bot), a 429 pauses the whole
+                            run for retry_after, 403 = blocked, network errors retried (RETRY_DELAYS); outbox =
+                            reset_tickets.notice in stats.db; kick(bot) after a campaign is stored and at startup; show_report
+                            edits the admin's page into progress / result
     settings.py             DEFAULT_SETTINGS + UserSettings (single source of truth), MODE_TYPES, SETTINGS_PRESETS
                             (fast / balanced / deep) with apply_preset / current_preset
     timezones.py            the user's zone (settings timezone.name) and local-time helpers, stdlib only: valid_zone
@@ -208,10 +216,11 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
       settings_ui.py        /settings: one rich page with buttons inside it (setp_ callbacks; presets row, Advanced
                             toggle, SECTIONS of Controls with friendly names, apply_setting shared with the keyboards),
                             else the settings_ inline keyboards
-      usage_ui.py           /usage: the user's own last-30-day usage as ONE legacy-Markdown message (quota meter,
+      usage_ui.py           /usage: the user's own last-30-day usage as ONE legacy-Markdown message (quota meter, bonus
+                            left, limit resets and until when,
                             requests/answers/tool calls/media described, tokens + cached share + est. cost + 7-day cost
                             sparkline, active reminders, workspace files and MB); "🔄 Refresh" (usage_refresh) edits it
-                            in place; SQLite, the directory walk and check_user_limits run in to_thread; `stats` is
+                            in place; "🎟 Use a limit reset" asks, then spends one; SQLite, the directory walk and get_quota run in to_thread; `stats` is
                             imported lazily
       profile_ui.py         /profile: the profile as legacy Markdown, paged under Telegram's 4096-char limit (render_pages),
                             🔄 Refresh / 🗑 Forget everything (confirm step); profile_ callbacks
@@ -237,6 +246,10 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             secure_container.sessions lazily (None = no manager: /sandbox says unavailable, hooks no-op)
       stats_ui.py           admin /stats: dashboard photo + text view, users page, per-user view, limits, block;
                             display names cached 1 h (successful lookups only)
+      grants_ui.py          admin: "🎁 Add Bonus" (one tap, user told at once) and the limit-reset form (one user or everyone:
+                            count → expiry preset or typed date → the admin's message, sent with its entities → preview →
+                            confirm); grant_ buttons carry a per-page token, so double taps and older pages do nothing; the
+                            open form (_form, in memory) takes the admin's next text (form_text, INPUT_TIMEOUT 10 min)
       widget_queries.py     taps inside a widget that ask the bot (`widget_query`, unknown to aiogram): WidgetQueryMiddleware
                             (outer, on dp.update) → handle_query: answered at once (ACK {"ok":true} or {"ok":false,"error"}),
                             only for a widget of the registry with allow_queries; joins the running turn of the widget's
@@ -357,7 +370,8 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             (copied in at every browser start; not a run_script script)
     Dockerfile, entrypoint.sh, requirements.txt   the sandbox image (python:3.12-slim + tools, Playwright Chromium at
                             /opt/pw-browsers, non-root user "runner", passwordless sudo for apt only)
-  stats.py                  StatsTracker singleton: SQLite data/stats.db, per-user action limits, the /usage helpers
+  stats.py                  StatsTracker singleton: SQLite data/stats.db, per-user action limits, bonuses and limit resets
+                            (get_quota, add_bonus, use_reset, create_reset_campaign, the notice outbox), the /usage helpers
                             get_user_usage_summary(user_id, days=30, daily_days=7) and get_user_workspace_size(user_id)
                             (os.walk of data/<uid>, symlinks by their own size, never followed)
   image_utils.py            JPEG/HEIC/PNG/WebP/GIF/BMP helpers (IMAGE_EXTENSIONS, flatten_to_rgb; pillow-heif registered
@@ -526,6 +540,7 @@ Deployment facts that are easy to get wrong:
    configures ffmpeg for pydub, starts the reminders loop, the `mcp-admin-refresh` task
    (`mcp_ui.refresh_admin_servers`) and the `oauth-web` task (`oauth_web.serve`: the sign-in callback endpoint
    when `PUBLIC_BASE_URL` is set; a bind or TLS failure is one ERROR line and the copy-paste fallback),
+   `broadcast.kick` (limit-reset notifications a restart interrupted),
    `start_sandbox_sessions` (when a SessionManager exists: `cleanup_stale`
    removes leftover session containers, awaited up to 120 s, then the `sandbox-reaper` task), registers the
    command menu (`register_commands` → `set_my_commands(bot_commands())`; a refusal by an old local Bot API
@@ -1253,7 +1268,11 @@ All paths are relative to the process cwd (`app/` in Docker → `/app/data`, bin
 ```
 data/
   userlist.json                     {users:[chat_id...], blocked_users:[...], invites:{inviter:{code:{created_at,used_by}}}}
-  stats.db (+ -wal/-shm)            SQLite: stats_events(user_id,event_type,event_subtype,extra_data,timestamp), user_limits(user_id,action_limit),
+  stats.db (+ -wal/-shm)            SQLite: stats_events(user_id,event_type,event_subtype,extra_data,timestamp,bonus_id: the bonus that paid
+                                    for it, NULL = counts against the limit), user_limits(user_id,action_limit),
+                                    limit_bonuses(user_id,amount,used,created_at), limit_resets(user_id,reset_at: the count starts there),
+                                    reset_campaigns(audience all|<uid>,resets,expires_at,text,entities,report_*), reset_tickets(campaign_id,
+                                    user_id,resets,used,expires_at,notice pending|sent|blocked|failed),
                                     usage_events(user_id,timestamp,model,api_calls,input/output/cache_read/cache_write_tokens,tool_calls,duration_s,cost_usd)
   mcp_servers.json                  (or MCP_SERVERS_FILE) the admin's MCP servers, hand-edited, offered to every user, read-only in /mcp,
                                     never rewritten by the bot: {"servers": [{name, url, transport: "http"|"sse", headers: {...}, enabled}]};
@@ -1640,7 +1659,8 @@ name; a new temp dir needs its own `.gitignore` line).
 ## Telegram layer conventions (aiogram)
 
 - Routers and middleware (`bot/handlers/__init__.py`): `public` (/start, /help, /invite: no auth; /help
-  shows unauthorized users the invite flow), `admin` (/listusers, /stats: `AuthMiddleware(require_admin=True)`),
+  shows unauthorized users the invite flow), `admin` (/listusers, /stats, `grant_` buttons and the limit-reset form's text:
+  `AuthMiddleware(require_admin=True)`),
   `ui` (/voice, /timezone + `tz_` buttons, /settings, /reminders + the pending-edit text handler, /usage,
   /profile, /mcp, /sandbox, /cancel, `queue_cancel`, Stop, shared locations (`F.location` → time zone), `ask_`
   answers, Listen/Reasoning, `usage_`/`profile_`/`mcp_`/`sandbox_` buttons: `AuthMiddleware()`, also on the
@@ -1670,7 +1690,9 @@ name; a new temp dir needs its own `.gitignore` line).
   `setp_` (settings page, incl. `setp_preset_<name>`, `setp_ui_advanced`), `reminder_`/`reminders_`, `noop`,
   `queue_cancel`, `queue_stop_<job token>` (Stop in the status), `ask_<qid>_<i>` (ask_user_choice),
   `turn_<retry|cont|listen|reason>_<turn id>` / `turn_fu_<turn id>_<i>` (turn buttons; a `turn_` catch-all
-  answers "expired"), `stats_`, `usage_refresh` (`usage_ui.usage_button` matches `usage_`), `profile_`
+  answers "expired"), `stats_`, `grant_bonus_<uid>` / `grant_resets_<uid|all>` / `grant_<action>_<token>[_<value>]`
+  (`grants_ui.grant_button`), `usage_refresh`, `usage_show`, `usage_reset`, `usage_resetyes_<left>` (`usage_ui.usage_button`
+  matches `usage_`), `profile_`
   (`profile_refresh`, `profile_clear`, `profile_clear_yes`, `profile_cancel` → `profile_ui.profile_button`),
   `mcp_<action>[_<name>]` (`mcp_toggle_`, `mcp_refresh_`, `mcp_remove_` → confirm `mcp_rm_` / `mcp_back`,
   `mcp_refreshall`, `mcp_signin_` (OAuth: start the background sign-in, a new "Connecting…" message becomes the
@@ -1696,7 +1718,9 @@ name; a new temp dir needs its own `.gitignore` line).
   settings_mode_set_, tz_set_, reminder_snooze_, reminder_delay_, reminder_edit_, reminders_new). Read the chat from
   `callback.message.chat.id` and guard `isinstance(callback.message, Message)`. Answer the callback best-effort
   (an old query raises).
-- Message handlers outside `chat`: `reminders_ui.reminder_edit_text` (`F.text & ~F.text.startswith("/")` AND
+- Message handlers outside `chat`: `grants_ui.form_text` (admin router, so before `ui` and `chat`; its filter
+  `_form_waits` checks the chat id of the form, or every user's text would match and be denied) and
+  `reminders_ui.reminder_edit_text` (`F.text & ~F.text.startswith("/")` AND
   `_edit_is_pending`: the chat has a pending `✏️ Edit text`, `_pending_edits[user_id] = (reminder id, monotonic
   deadline)`, `EDIT_TIMEOUT` 300 s) sits on the `ui` router, which runs before `chat`, so the next plain text
   becomes the reminder text and never reaches the agent; it is not a queue job, so it also works while a turn
@@ -1768,7 +1792,11 @@ name; a new temp dir needs its own `.gitignore` line).
 - Action-limit accounting counts **every** `stats_events` row in 30 days: each received message,
   sent message, tool call (`memory_search`, `view_image`, `user_profile_*` and `mcp_*` included), describe
   call (now only the document fallback path and video frames) and media group. A turn with 20 tool calls
-  costs ~22 of the default 50. Any new `stats_tracker.track_*` call burns user quota. `/usage` (ui router,
+  costs ~22 of the default 50. Any new `stats_tracker.track_*` call burns user quota. `StatsTracker.get_quota` leaves out
+  events before the user's last limit reset and events a bonus paid for: reading the quota charges what is over the limit
+  to the bonuses (oldest first, only events after the bonus was given), so a bonus is spent only once the limit is used
+  up and those actions never count again. A limit reset is a ticket the user spends in `/usage` (or from the "limit
+  reached" answer); `use_reset` takes the number of tickets the button showed, so a double tap spends one. `/usage` (ui router,
   no quota check) shows the user the same meter; for admins `check_user_limits` returns `used=0`, so it
   shows the summary's `actions` count next to "unlimited".
 - `/mcp add` with a token deletes the command message (best effort) as soon as a token is present, before
@@ -2351,6 +2379,9 @@ name; a new temp dir needs its own `.gitignore` line).
   and calls `accept(..., prepare=, run=)`, so the message can join a running turn (the inject path), go into the
   message window with others (`prepare`, then `inbox.combine`) or queue alone (`run`). `prepare_<kind>` must not
   depend on running inside the job: it also runs as a task while the window is open. Tests in `tests/test_inbox.py`.
+- **Notify many users**: put the messages into an outbox table and let `bot/broadcast.py` send them (`kick`); never loop
+  over users with `bot.send_message` (past ~30 messages/s every call of the bot gets a 429, answers to users included) and
+  never start a second sender next to it. One message to one user: `broadcast.deliver`.
 - **Add a background job**: an `async` loop started from `bot/app.py:on_startup` and appended to
   `runtime.background_tasks`; to run the agent from it, submit a `Job` to `runtime.queue`.
 - **Add an image engine**: a row in `models.IMAGE_BACKENDS` (model id, provider, which operations and knobs it
