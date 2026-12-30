@@ -164,7 +164,7 @@ def test_mem_limit_reaches_docker_run_and_defaults_to_512m(manager):
 
     assert manager.run_command("7", "python x.py") == "hello"
     assert runs[0]["mem_limit"] == cm_module.DEFAULT_MEM_LIMIT == "512m"
-    assert runs[0]["network_mode"] == "none"
+    assert runs[0]["network_mode"] == "none" and runs[0]["cap_drop"] == ["MKNOD"]
 
     manager.run_command("7", "python x.py", 30, True, "1g")
     assert runs[1]["mem_limit"] == "1g" and runs[1]["network_mode"] == "bridge"
@@ -179,6 +179,43 @@ def test_run_command_keyword_signature_is_backwards_compatible(manager):
     manager.docker_client, runs = _fake_docker(FakeContainer(status=2, logs=b"bad"))
     result = manager.run_command("7", "false", 10, False)
     assert result.startswith("Error (exit code 2):") and runs[0]["mem_limit"] == "512m"
+
+
+def test_the_log_never_shows_what_users_run(manager, caplog):
+    """Commands, code, scripts and package names are private: the log has their size at most."""
+    from secure_container.secure_tool_wrapper import SecureToolWrapper
+    from secure_container.tool_integrator import ToolIntegrator
+
+    class FakeTerminal:
+        user_id = "7"
+        tools_schema = property(lambda self: [])
+
+        def run_command(self, command):
+            raise AssertionError("not patched")
+
+        execute_tool = run_command
+
+    class Failing(FakeContainer):
+        def wait(self, timeout=None):
+            raise cm_module.ContainerError(self, 1, "echo secret", "secure-container", b"secret")
+
+    integrator = ToolIntegrator.__new__(ToolIntegrator)
+    integrator.secure_wrapper = SecureToolWrapper.__new__(SecureToolWrapper)
+    integrator.secure_wrapper.container_manager = manager
+    integrator.patch_terminal_tools(FakeTerminal)
+    tools = FakeTerminal()
+    user_dir = manager.base_data_path / "7"
+    user_dir.mkdir(parents=True)
+    (user_dir / "installed_packages.txt").write_text("secret-package\nBad/secret\n")
+    with caplog.at_level("DEBUG"):
+        for container in (FakeContainer(logs=b"secret output"), Failing()):
+            manager.docker_client, _ = _fake_docker(container)
+            assert "secret" in tools.run_command("echo secret")
+            tools.run_shell_script("echo secret")
+            tools.install_package("secret-package")
+            integrator.secure_wrapper.wrap_python_execution("7", "print('secret')")
+    assert "<11 chars>" in caplog.text and "ContainerError" in caplog.text
+    assert "secret" not in caplog.text
 
 
 def test_workspace_temp_files_are_never_chmodded_through_a_swapped_link(manager, monkeypatch, tmp_path):

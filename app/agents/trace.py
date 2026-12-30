@@ -7,6 +7,7 @@ one-line summary above the answer afterwards. Pure data, no Telegram or API impo
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -15,6 +16,7 @@ PREVIEW_CHARS = 60
 ARGS_CHARS = 500  # JSON of a call's arguments kept for the expandable summary
 RESULT_CHARS = 800  # beginning of a call's result kept for the expandable summary
 THINKING_CHARS = 6000  # of the model's (summarized) thinking kept per turn
+_usage_lock = threading.Lock()  # blocking tools (web search) add their usage from worker threads
 # Argument keys worth showing, most informative first.
 _ARG_PRIORITY = ("query", "command", "script", "code", "url", "prompt", "text", "message", "path", "filename", "file_path")
 
@@ -37,6 +39,12 @@ def describe_args(args: dict | None, limit: int = PREVIEW_CHARS) -> str:
         return ""
     line = " ".join(value.split())
     return line if len(line) <= limit else line[: limit - 1] + "…"
+
+
+def _cost(model: str, counts: dict) -> float | None:
+    from models import estimate_cost
+
+    return estimate_cost(model, counts["input_tokens"], counts["output_tokens"], counts["cache_read_tokens"], counts["cache_write_tokens"])
 
 
 def _first_line(text: str, limit: int = PREVIEW_CHARS) -> str:
@@ -108,9 +116,11 @@ class ToolTrace:
     cache_write_tokens: int = 0
     usage_by_model: dict = field(default_factory=dict)  # model -> the same five counters
     thinking: list[str] = field(default_factory=list)  # summarized thinking of the turn, in order
-    # Set once the turn's usage was recorded (bot.agent_runner.record_late_usage): called with
-    # (model, counts, cost_usd) for every later addition, e.g. a call that went on in the background.
+    # Set once the turn's usage was recorded (``settle``): called with (model, counts, cost_usd) for
+    # every later addition, e.g. a call that went on in the background.
     on_late_usage: Callable[[str, dict, float | None], None] | None = field(default=None, repr=False, compare=False)
+    # Called with the cost (None: no known price) of every addition just before it is counted (bot.spend).
+    on_cost: Callable[[float | None], None] | None = field(default=None, repr=False, compare=False)
 
     def add_usage(self, usage, model: str | None = None, cost_usd: float | None = None) -> None:
         """Accumulate a Messages API ``usage`` object (attributes or dict), per model too.
@@ -132,19 +142,30 @@ class ToolTrace:
             "cache_read_tokens": int(get("cache_read_input_tokens") or 0),
             "cache_write_tokens": int(get("cache_creation_input_tokens") or 0),
         }
-        for key, value in counts.items():
-            setattr(self, key, getattr(self, key) + value)
-        bucket = self.usage_by_model.setdefault(model or "unknown", {k: 0 for k in counts})
-        for key, value in counts.items():
-            bucket[key] += value
-        if cost_usd is not None:
-            bucket["cost_usd"] = bucket.get("cost_usd", 0.0) + cost_usd
-        late = self.on_late_usage
+        if self.on_cost is not None:
+            self.on_cost(_cost(model or "unknown", counts) if cost_usd is None else cost_usd)
+        with _usage_lock:
+            for key, value in counts.items():
+                setattr(self, key, getattr(self, key) + value)
+            bucket = self.usage_by_model.setdefault(model or "unknown", {k: 0 for k in counts})
+            for key, value in counts.items():
+                bucket[key] += value
+            if cost_usd is not None:
+                bucket["cost_usd"] = bucket.get("cost_usd", 0.0) + cost_usd
+            late = self.on_late_usage
         if late is not None:
             try:
                 late(model or "unknown", dict(counts), cost_usd)
             except Exception:  # noqa: BLE001 - accounting never breaks a tool call
                 pass
+
+    def settle(self, on_late_usage: Callable[[str, dict, float | None], None]) -> dict[str, dict]:
+        """The usage so far, per model with its ``cost_usd``, to be stored now; everything added from here
+        on goes to ``on_late_usage``. One step, so that what a worker thread adds meanwhile is neither
+        lost nor stored twice."""
+        with _usage_lock:
+            self.on_late_usage = on_late_usage
+            return {model: {**u, "cost_usd": self.model_cost(model)} for model, u in self.usage_by_model.items()}
 
     def add_thinking(self, text: str) -> None:
         text = (text or "").strip()
@@ -158,14 +179,10 @@ class ToolTrace:
 
     def model_cost(self, model: str) -> float | None:
         """Estimated cost of one model's usage this turn: the cost recorded with it, else MODEL_PRICES."""
-        from models import estimate_cost
-
         u = self.usage_by_model.get(model)
         if not u:
             return None
-        if "cost_usd" in u:
-            return u["cost_usd"]
-        return estimate_cost(model, u["input_tokens"], u["output_tokens"], u["cache_read_tokens"], u["cache_write_tokens"])
+        return u["cost_usd"] if "cost_usd" in u else _cost(model, u)
 
     @property
     def cost_usd(self) -> float | None:

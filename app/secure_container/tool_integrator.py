@@ -5,6 +5,7 @@ import inspect
 import logging
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Callable
+import content_log
 from .secure_tool_wrapper import SecureToolWrapper
 
 # Set up logging
@@ -91,7 +92,7 @@ class ToolIntegrator:
         
         def secure_run_command(self, command, timeout=30, network_enabled=False):
             """Secure version of run_command that runs in a container"""
-            logger.info(f"Intercepted terminal command for user {self.user_id}: {command}")
+            logger.info(f"Intercepted terminal command for user {self.user_id}: {content_log.show(command)}")
             return self.secure_wrapper.wrap_terminal_command(self.user_id, command, timeout, network_enabled)
         
         # Add secure wrapper to the class
@@ -115,7 +116,7 @@ class ToolIntegrator:
         
         def install_package(self, package_name, manager="apt", timeout=300):
             """Install apt or pip packages in the sandbox session and save them for replay"""
-            logger.info(f"Installing {manager} package {package_name} for user {self.user_id}")
+            logger.info(f"Installing {manager} package(s) for user {self.user_id}")
             return self.secure_wrapper.wrap_package_installation(
                 self.user_id, package_name, timeout=timeout, manager=manager
             )
@@ -370,7 +371,7 @@ class ToolIntegrator:
         
         def secure_install_package(self, package_name, timeout=300):
             """Secure version of install_package that runs in a container"""
-            logger.info(f"Intercepted package installation for user {self.user_id}: {package_name}")
+            logger.info(f"Intercepted package installation for user {self.user_id}")
             return self.secure_wrapper.wrap_package_installation(self.user_id, package_name, timeout=timeout)
         
         system_tools_class.install_package = secure_install_package
@@ -390,7 +391,7 @@ class ToolIntegrator:
         
         def secure_check_system_info(self, info_type="all"):
             """Secure version of check_system_info that runs in a container"""
-            logger.info(f"Intercepted system info check for user {self.user_id}: {info_type}")
+            logger.info(f"Intercepted system info check for user {self.user_id}")
             
             script_content = f"""#!/bin/bash
 echo "System Information:"
@@ -439,7 +440,7 @@ fi
         
         def secure_manage_service(self, service_name, action="status", timeout=60):
             """Secure version of manage_service that runs in a container"""
-            logger.info(f"Intercepted service management for user {self.user_id}: {service_name} ({action})")
+            logger.info(f"Intercepted service management for user {self.user_id}")
             
             script_content = f"""#!/bin/bash
 echo "Service Management: {service_name} ({action})"
@@ -464,7 +465,7 @@ fi
         
         def secure_monitor_process(self, process_name="", show_details=False):
             """Secure version of monitor_process that runs in a container"""
-            logger.info(f"Intercepted process monitoring for user {self.user_id}: {process_name}")
+            logger.info(f"Intercepted process monitoring for user {self.user_id}")
             
             script_content = f"""#!/bin/bash
 echo "Process Monitoring:"
@@ -498,7 +499,7 @@ fi
         
         def secure_network_diagnostics(self, target="localhost", diagnostic_type="ping", timeout=60):
             """Secure version of network_diagnostics that runs in a container"""
-            logger.info(f"Intercepted network diagnostics for user {self.user_id}: {target} ({diagnostic_type})")
+            logger.info(f"Intercepted network diagnostics for user {self.user_id}")
             
             script_content = f"""#!/bin/bash
 echo "Network Diagnostics:"
@@ -589,7 +590,7 @@ echo "... (showing only first 20 system packages)"
         
         def secure_remove_package(self, package_name):
             """Secure version of remove_package that runs in a container"""
-            logger.info(f"Intercepted remove package for user {self.user_id}: {package_name}")
+            logger.info(f"Intercepted remove package for user {self.user_id}")
             
             script_content = f"""#!/bin/bash
 echo "Removing package from installed list: {package_name}"
@@ -618,7 +619,7 @@ echo "Package {package_name} removed from installed packages list."
         # Patch install_python_package method
         def secure_install_python_package(self, package_name, timeout=300):
             """Secure version of install_python_package that runs in a container"""
-            logger.info(f"Intercepted pip package installation for user {self.user_id}: {package_name}")
+            logger.info(f"Intercepted pip package installation for user {self.user_id}")
             return self.secure_wrapper.wrap_python_package_installation(self.user_id, package_name, timeout=timeout)
 
         system_tools_class.install_python_package = secure_install_python_package
@@ -657,7 +658,7 @@ fi
         # Patch remove_python_package method
         def secure_remove_python_package(self, package_name):
             """Secure version of remove_python_package that runs in a container"""
-            logger.info(f"Intercepted remove Python package for user {self.user_id}: {package_name}")
+            logger.info(f"Intercepted remove Python package for user {self.user_id}")
 
             script_content = f"""#!/bin/bash
 echo "Removing Python package from installed list: {package_name}"

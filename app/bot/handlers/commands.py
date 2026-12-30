@@ -17,6 +17,7 @@ from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+import content_log
 from bot import timezones
 from bot.auth import auth
 from bot.config import config
@@ -147,7 +148,7 @@ async def _redeem_invite(message: Message, bot: Bot, user_id: str, code: str) ->
                 parse_mode="HTML",
             )
         except Exception as e:  # noqa: BLE001
-            logger.error("Failed to notify admin: %s", e)
+            logger.error("Failed to notify admin: %s", content_log.error(e))
 
 
 @public_router.message(CommandStart())
@@ -314,7 +315,7 @@ async def timezone_button(callback: CallbackQuery, user_id: str) -> None:
     try:
         await callback.answer()
     except Exception as e:  # noqa: BLE001 - the query may have expired
-        logger.debug("Could not answer the timezone button: %s", e)
+        logger.debug("Could not answer the timezone button: %s", content_log.error(e))
     if not isinstance(callback.message, Message):
         return
     data = callback.data or ""

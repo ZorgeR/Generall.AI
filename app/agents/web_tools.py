@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 from urllib.parse import urlparse
 
+import safe_files
 from agents.paths import ensure_real_dir
 
 logger = logging.getLogger(__name__)
@@ -197,7 +198,7 @@ class WebTools:
                 label = re.sub(r"\s+", " ", str(text_label)).strip() or "(no text)"
                 parts.append(f"- {label} — {href}")
         if shot_rel:
-            if (self.base_path / shot_rel).exists():
+            if safe_files.is_file(self.base_path / shot_rel):
                 parts += ["", f"Screenshot: {shot_rel} (view it with view_image)"]
             else:
                 parts += ["", "Screenshot: not saved (the browser could not write it)"]

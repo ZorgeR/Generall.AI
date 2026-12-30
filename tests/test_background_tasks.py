@@ -62,7 +62,7 @@ def env(monkeypatch, tmp_path):
     )
     monkeypatch.setitem(sys.modules, "stats", stats)
     monkeypatch.setattr(streaming, "config", SimpleNamespace(streaming_enabled=False))
-    monkeypatch.setattr(limits, "check_user_limits", lambda uid: (True, 0, 50))
+    monkeypatch.setattr(limits, "admit", lambda uid, **kw: limits.Quota(0, 50))
     rich.reset()
     inbox.reset()
     background.reset()

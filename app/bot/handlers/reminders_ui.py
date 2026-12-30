@@ -264,7 +264,7 @@ def render_info(reminder: dict[str, Any], zone) -> str:
     if reminder.get("last_triggered"):
         lines.append(f"Last Triggered: {_format_time(reminder['last_triggered'], zone)}")
     if kind == "agent" and reminder.get("last_result"):
-        result = "quiet (nothing new)" if reminder.get("last_result") == "quiet" else "answered"
+        result = {"quiet": "quiet (nothing new)", "paused": "skipped, a limit was used up"}.get(reminder["last_result"], "answered")
         quiet_runs = int(reminder.get("quiet_runs") or 0)
         lines.append(f"Last run: {result}" + (f", {quiet_runs} quiet run(s) so far" if quiet_runs else ""))
     if reminder.get("snoozed_from"):
@@ -331,7 +331,7 @@ def reset() -> None:
 
 async def show_reminders_menu(message: Message, user_id: str, page: int = 1) -> None:
     """Send the main reminders menu (a fresh message) with the list of active reminders."""
-    if not reminders_store.path(user_id).exists():
+    if not reminders_store.exists(user_id):
         await answer_md(message, "No reminders found.\n\n" + NEW_HINT)
         return
 

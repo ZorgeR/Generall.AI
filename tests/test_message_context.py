@@ -1,6 +1,7 @@
 """Reply / forward context (F1): the preamble text, and every content job putting it in front of its prompt."""
 import shutil
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -286,8 +287,11 @@ class FakeBot:
         return self._msg()
 
     async def download(self, file, destination=None, **kw):
-        with open(destination, "wb") as f:
-            f.write(b"data")
+        """Into an open file (a workspace file, ``safe_files.open_write``) or to a temp path, as aiogram."""
+        if hasattr(destination, "write"):
+            destination.write(b"data")
+        else:
+            Path(destination).write_bytes(b"data")
 
 
 class _Stats:

@@ -23,8 +23,9 @@ that arrived earlier (a message the running turn's inbox did not consume,
 ``bot.inbox``, or an album flushed after a text) keeps its place. ``thread_id`` and
 ``from_user`` say whether a pending job holds a user's message in a forum topic:
 ``has_pending_user_jobs`` is how the handlers know a new message must queue behind
-it instead of joining the running turn. ``on_drop`` is called when ``cancel()`` drops a
-job before it ran (a requeued inbox message cancels its preparation still in flight).
+it instead of joining the running turn. ``on_drop`` is called when a job never ran:
+``cancel()`` or ``may_start`` dropped it, in the queue or while it waited to start (a
+requeued inbox message then cancels its preparation still in flight).
 """
 from __future__ import annotations
 
@@ -36,6 +37,8 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
+
+import content_log
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +79,7 @@ class Job:
     seq: int = field(default_factory=next_seq)  # arrival order: a queued job goes before pending jobs with a larger one
     thread_id: int | None = None  # the forum topic of the message it answers (None: none / not a topic)
     from_user: bool = False  # holds a user's message or button press (not a scheduled task or a notification)
-    on_drop: Callable[[], Any] | None = None  # cancel() dropped it before it ran (never raises into cancel)
+    on_drop: Callable[[], Any] | None = None  # it was dropped before it ran: cancel(), may_start (never raises into them)
 
     @property
     def elapsed(self) -> float:
@@ -140,6 +143,7 @@ class QueueManager:
         turn_timeout: float = 1800.0,
         on_timeout: Callable[[Job], Awaitable[None]] | None = None,
         on_error: Callable[[Job, BaseException], Awaitable[None]] | None = None,
+        may_start: Callable[[Job], Awaitable[bool]] | None = None,
         shutdown_grace: float = 10.0,
     ) -> None:
         self._users: dict[str, _UserQueue] = {}
@@ -147,6 +151,9 @@ class QueueManager:
         self.turn_timeout = turn_timeout
         self.on_timeout = on_timeout
         self.on_error = on_error
+        # Asked right before a queued message or button press of a user runs; False = it is dropped
+        # (whoever says no has told the user). It may have waited while earlier ones used up a budget.
+        self.may_start = may_start
         self.shutdown_grace = shutdown_grace
         self._closed = False
 
@@ -204,11 +211,7 @@ class QueueManager:
                 break
         dropped_jobs, uq.pending = uq.pending, []
         for job in dropped_jobs:
-            if job.on_drop is not None:
-                try:
-                    job.on_drop()
-                except Exception as e:  # noqa: BLE001
-                    logger.debug("on_drop of %r for %s failed: %s", job.label, user_id, e)
+            self._dropped(job)
         cancelled = False
         if uq.current_task is not None and not uq.current_task.done():
             # A job already stopping (a Stop button, the deadline) is left to finish its
@@ -271,8 +274,19 @@ class QueueManager:
         Runs inside the cancellable task so /cancel also works while waiting for a slot.
         """
         async with self._semaphore:
+            if job.from_user and self.may_start is not None and not await self.may_start(job):
+                logger.info("Job %r for %s not started", job.label, job.user_id)
+                return
             job.started_at = time.monotonic()
             await asyncio.wait_for(job.run(ctx), timeout=self.turn_timeout)
+
+    @staticmethod
+    def _dropped(job: Job) -> None:
+        if job.on_drop is not None:
+            try:
+                job.on_drop()
+            except Exception as e:  # noqa: BLE001
+                logger.debug("on_drop of %r for %s failed: %s", job.label, job.user_id, content_log.error(e))
 
     async def _worker(self, user_id: str, uq: _UserQueue) -> None:
         while True:
@@ -302,13 +316,15 @@ class QueueManager:
                 # worker itself was asked to stop, honour that instead of looping on.
                 if _worker_is_being_cancelled():
                     raise asyncio.CancelledError() from e
-                logger.exception("Job %r for %s failed: %s", job.label, user_id, e)
+                logger.error("Job %r for %s failed:\n%s", job.label, user_id, content_log.trace(e))
                 if self.on_error:
                     await self._safe(self.on_error(job, e))
             else:
                 if _worker_is_being_cancelled():
                     raise asyncio.CancelledError()
             finally:
+                if job.started_at is None:  # refused by may_start, or cancelled before it ran
+                    self._dropped(job)
                 uq.current = None
                 uq.current_task = None
                 uq.context = None
@@ -319,4 +335,4 @@ class QueueManager:
         try:
             await coro
         except Exception as e:  # noqa: BLE001
-            logger.error("Queue callback failed: %s", e)
+            logger.error("Queue callback failed: %s", content_log.error(e))

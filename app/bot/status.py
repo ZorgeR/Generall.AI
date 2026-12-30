@@ -41,6 +41,7 @@ from aiogram.types import (
     RichMessageButton,
 )
 
+import content_log
 from bot import rich as rich_render
 from bot.ui import escape_markdown, is_not_modified
 
@@ -327,12 +328,12 @@ class StatusMessage:
                 # This particular progress payload was refused; the summary is a
                 # different message, so do not give up on rich for the whole turn.
                 self._progress_failures += 1
-                logger.warning("Rich status update rejected (%s); plain text for this update", e)
+                logger.warning("Rich status update rejected (%s); plain text for this update", content_log.error(e))
             else:
-                logger.warning("Rich status summary rejected (%s); falling back to text", e)
+                logger.warning("Rich status summary rejected (%s); falling back to text", content_log.error(e))
                 self.rich = False
         except Exception as e:  # noqa: BLE001 - network hiccup: keep rich mode, skip this update
-            logger.warning("Rich status edit failed: %s", e)
+            logger.warning("Rich status edit failed: %s", content_log.error(e))
         return False
 
     async def _edit_without_buttons(self, blocks: list, keyboard: InlineKeyboardMarkup, error: Exception) -> bool:
@@ -341,10 +342,10 @@ class StatusMessage:
             await self._rich_edit(blocks, keyboard)
         except TelegramBadRequest as e:
             if not is_not_modified(e):
-                logger.debug("Rich status refused without the button row too: %s", e)
+                logger.debug("Rich status refused without the button row too: %s", content_log.error(e))
                 return False
         except Exception as e:  # noqa: BLE001 - the original error decides what happens next
-            logger.debug("Rich status retry without the button row failed: %s", e)
+            logger.debug("Rich status retry without the button row failed: %s", content_log.error(e))
             return False
         # Only the button row was the problem: later edits use the inline keyboard right away.
         rich_render.mark_buttons_unavailable(str(error))

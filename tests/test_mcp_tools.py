@@ -287,6 +287,14 @@ async def test_connection_errors_never_raise_and_are_recorded(tools, wired, monk
     assert recorded[-1] == (USER, "demo", None) and srv["error"] is None  # cleared once it works again
 
 
+async def test_the_log_names_the_server_not_its_address(tools, wired, caplog):
+    provider, srv = tools
+    srv["url"] = "https://mcp.example.com/s/PATHSECRET/mcp?key=QUERYSECRET"
+    wired.session.fail_on = "call_tool"
+    await provider.execute_tool("mcp_demo_echo", {})
+    assert "MCP call mcp_demo_echo (demo) failed" in caplog.text and "SECRET" not in caplog.text
+
+
 async def test_a_failing_store_write_does_not_hide_the_result(tools, wired, monkeypatch):
     provider, _ = tools
 

@@ -114,9 +114,10 @@ async def test_describe_image_prepares_a_small_jpeg_and_asks_the_chosen_model(wo
 
     seen: list[tuple] = []
 
-    async def anthropic(question, path):
+    async def anthropic(question, path, user_id=None):
         with Image.open(path) as img:
             seen.append(("anthropic", question, img.format, img.size, path))
+        assert user_id == USER  # its cost is the user's
         return "a cat"
 
     async def openai(question, path, user_id=None):
@@ -181,6 +182,7 @@ async def test_read_document_unknown_types_go_to_describe_document(workspace, mo
     monkeypatch.setattr(media, "describe_document", describe)
     assert await VisionTools(USER).read_document("documents/data.bin", question="what?") == "binary stuff"
     assert describe.await_args.args == ("what?", str((workspace / "documents" / "data.bin").resolve()))
+    assert describe.await_args.kwargs == {"user_id": USER}
     assert (await VisionTools(USER).read_document("../8/secret.png")).startswith("Error:")
 
 

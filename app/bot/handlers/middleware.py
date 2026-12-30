@@ -12,23 +12,21 @@ from typing import Any, Awaitable, Callable
 from aiogram import BaseMiddleware
 from aiogram.types import (
     CallbackQuery,
-    InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
     MessageGenerationStopped,
     TelegramObject,
 )
 
+import content_log
+from bot import notices
 from bot.auth import auth
-from bot.limits import check_user_limits, get_quota, limit_reached_text
+from bot.limits import admit
 
 logger = logging.getLogger(__name__)
 
 UNAUTHORIZED_TEXT = "Unauthorized. You need an invite to use this bot."
 ADMIN_ONLY_TEXT = "Unauthorized. Only admin can use this command."
-USE_RESET_BUTTON = InlineKeyboardMarkup(
-    inline_keyboard=[[InlineKeyboardButton(text="🎟 Use a limit reset", callback_data="usage_reset")]]
-)
 
 
 def event_chat_id(event: TelegramObject) -> int | None:
@@ -50,7 +48,7 @@ async def _deny(event: TelegramObject, text: str, reply_markup: InlineKeyboardMa
         elif isinstance(event, CallbackQuery):
             await event.answer(text, show_alert=True)
     except Exception as e:  # noqa: BLE001
-        logger.debug("Could not deliver denial: %s", e)
+        logger.debug("Could not deliver denial: %s", content_log.error(e))
 
 
 class AuthMiddleware(BaseMiddleware):
@@ -77,10 +75,11 @@ class AuthMiddleware(BaseMiddleware):
             return None
         data["user_id"] = user_id
         if self.check_limits:
-            allowed, _, limit = check_user_limits(user_id)
-            if not allowed:
-                quota = get_quota(user_id)
-                await _deny(event, limit_reached_text(quota), USE_RESET_BUTTON if quota.can_reset else None)
+            quota = admit(user_id)
+            if not quota.allowed:
+                if quota.total_reached and (bot := data.get("bot") or event.bot) is not None:
+                    notices.watch_day_budget(bot)
+                await _deny(event, *await notices.limit_message(user_id, quota))
                 return None
-            data["limit"] = limit
+            data["limit"] = quota.limit
         return await handler(event, data)

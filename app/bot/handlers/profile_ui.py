@@ -24,6 +24,7 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+import content_log
 from bot.profile import Profile, profile_store
 from bot.ui import answer_md, edit_md, escape_markdown
 
@@ -142,7 +143,7 @@ async def profile_button(callback: CallbackQuery, user_id: str) -> None:
     try:
         await callback.answer()
     except Exception as e:  # noqa: BLE001 - an old query; the action still happens
-        logger.debug("Could not answer the profile button: %s", e)
+        logger.debug("Could not answer the profile button: %s", content_log.error(e))
     if not isinstance(callback.message, Message):
         return
     if callback.data == CLEAR:

@@ -8,7 +8,11 @@
 #     (deploy/render_env.py; secrets win over variables on the same key).
 # Protection rules on the PROD environment (required reviewers, branch limits)
 # gate the job before any step runs. Secret values are never printed: the log
-# shows key names only.
+# shows key names only. The log of a run is public: it never shows the bot's own log,
+# which can hold private chats (bot_report in deploy/remote_deploy.sh decides what it says).
+#
+# The deploy scripts come from the branch the workflow runs from, not from the ref being
+# deployed: rolling back to an older ref must not bring back an older script.
 name: Deploy to production
 
 on:
@@ -48,10 +52,11 @@ jobs:
       DRY_RUN: ${{ inputs.dry_run }}
 
     steps:
-      - name: Check out ${{ inputs.ref }}
+      - name: Check out the deploy scripts
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
+
+      - name: Check that ${{ inputs.ref }} exists
+        run: git fetch --quiet --depth 1 -- origin "$DEPLOY_REF" || { echo "::error::No branch, tag or full commit SHA '$DEPLOY_REF' in this repository"; exit 1; }
 
       - name: Check the deploy settings
         env:
@@ -212,5 +217,5 @@ jobs:
         if: failure()
         run: |
           set +x
-          ssh prod "cd $(printf '%q' "$SERVER_CODE_ROOT_PATH") && docker compose ps && echo && docker compose logs --tail 200 --no-log-prefix bot" \
+          ssh prod "DIAGNOSTICS=1 ROOT=$(printf '%q' "$SERVER_CODE_ROOT_PATH") bash -s" < deploy/remote_deploy.sh \
             || echo "::warning::Could not collect diagnostics from the server"

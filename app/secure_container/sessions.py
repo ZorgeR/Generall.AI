@@ -74,6 +74,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+import content_log
+
 logger = logging.getLogger(__name__)
 
 
@@ -139,6 +141,7 @@ REPLAY_TIMEOUT = 900              # the package replay at session start
 OOM_SCORE_ADJ = 800
 PIDS_LIMIT = 512
 NANO_CPUS = 1_000_000_000         # one CPU per container, like the one-off containers
+CAP_DROP = ["MKNOD"]              # Docker grants it by default; a workspace needs no device files (sudo apt works without)
 
 WORKSPACE = "/home/runner/workspace"
 BROWSER_MOUNT = "/run/browser"
@@ -478,7 +481,7 @@ def persisted_packages(user_dir: Path) -> dict[str, list[str]]:
         valid = [t for t in tokens if valid_package(manager, t)]
         skipped = [t for t in tokens if t not in valid]
         if skipped:
-            logger.warning("Skipping invalid %s package names in %s: %s", manager, Path(user_dir) / name, skipped)
+            logger.warning("Skipping %d invalid %s package name(s) in %s", len(skipped), manager, Path(user_dir) / name)
         result[manager] = valid
     return result
 
@@ -654,7 +657,7 @@ def _run_quiet(argv: list[str]) -> int:
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.SubprocessError) as e:
-        logger.debug("%s failed: %s", argv[0], e)
+        logger.debug("%s failed: %s", argv[0], str(e))
         return -1
     if done.returncode != 0:
         logger.debug("%s exited %s: %s", " ".join(argv), done.returncode, (done.stderr or "").strip())
@@ -1103,7 +1106,7 @@ class SessionManager:
         try:
             real_dir(path, 0o777)
         except OSError as e:
-            logger.warning("Could not prepare %s: %s", path, e)
+            logger.warning("Could not prepare %s: %s", path, str(e))
             Path(path).mkdir(parents=True, exist_ok=True)
         return path
 
@@ -1120,6 +1123,7 @@ class SessionManager:
             oom_score_adj=OOM_SCORE_ADJ,
             pids_limit=PIDS_LIMIT,
             nano_cpus=NANO_CPUS,
+            cap_drop=list(CAP_DROP),
             labels={LABEL_KIND: kind, LABEL_USER: uid},
             working_dir=WORKSPACE,
         )
@@ -1134,7 +1138,7 @@ class SessionManager:
                 return self._start_shell(uid)
             return self._start_browser(uid, remember)
         except OSError as e:  # preparing the directories or copying the server script failed
-            logger.error("Could not prepare the %s session of %s: %s", kind, uid, e)
+            logger.error("Could not prepare the %s session of %s: %s", kind, uid, str(e))
             what = "sandbox" if kind == SHELL else "browser"
             raise SessionStartError(f"The {what} could not start: {e}") from e
 
@@ -1150,7 +1154,7 @@ class SessionManager:
                 **self._run_kwargs(SHELL, uid, SESSION_MEM_MB),
             )
         except Exception as e:  # noqa: BLE001 - docker errors become a readable refusal
-            logger.error("Could not start sandbox session %s: %s", name, e)
+            logger.error("Could not start sandbox session %s: %s", name, str(e))
             raise SessionStartError(f"The sandbox could not start: {e}") from e
         now = self._clock()
         session = Session(uid, SHELL, container, name, now, now, SESSION_MEM_MB)
@@ -1158,7 +1162,7 @@ class SessionManager:
         try:
             self._replay_packages(session, user_dir)
         except Exception as e:  # noqa: BLE001
-            logger.error("Sandbox session %s broke during the package replay: %s", name, e)
+            logger.error("Sandbox session %s broke during the package replay: %s", name, content_log.error(e))
             self._stop(session)
             raise SessionStartError(f"The sandbox could not start: {e}") from e
         return session
@@ -1168,7 +1172,7 @@ class SessionManager:
         packages = persisted_packages(user_dir)
         if not packages["apt"] and not packages["pip"]:
             return
-        logger.info("Replaying saved packages in %s: %s", session.name, packages)
+        logger.info("Replaying saved packages in %s: %d apt, %d pip", session.name, len(packages["apt"]), len(packages["pip"]))
         started = time.monotonic()
         code, output = self._exec_raw(session, replay_script(packages["apt"], packages["pip"]), REPLAY_TIMEOUT)
         logger.info("Package replay in %s exited %s after %.0f s", session.name, code, time.monotonic() - started)
@@ -1196,7 +1200,7 @@ class SessionManager:
                 if os.path.lexists(path):
                     os.unlink(path)
             except OSError as e:
-                logger.warning("Could not remove %s: %s", path, e)
+                logger.warning("Could not remove %s: %s", path, str(e))
         name = f"browser-{uid}-{uuid.uuid4().hex[:8]}"
         try:
             container = self.docker.containers.run(
@@ -1210,14 +1214,14 @@ class SessionManager:
                 **self._run_kwargs(BROWSER, uid, BROWSER_MEM_MB),
             )
         except Exception as e:  # noqa: BLE001
-            logger.error("Could not start browser %s: %s", name, e)
+            logger.error("Could not start browser %s: %s", name, str(e))
             raise SessionStartError(f"The browser could not start: {e}") from e
         now = self._clock()
         session = Session(uid, BROWSER, container, name, now, now, BROWSER_MEM_MB, remember=remember)
         try:
             self._wait_for_browser(session)
         except Exception as e:  # noqa: BLE001
-            logger.error("Browser %s did not come up: %s", name, e)
+            logger.error("Browser %s did not come up: %s", name, content_log.error(e))
             self._stop(session, graceful=False)
             raise SessionStartError(f"The browser could not start: {e}") from e
         logger.info("Started browser %s (%s profile)", name, "persistent" if remember else "ephemeral")
@@ -1269,13 +1273,13 @@ class SessionManager:
                                {"id": "stop", "action": "_shutdown"}, BROWSER_CONTROL_TIMEOUT)
                 session.container.wait(timeout=10)
             except Exception as e:  # noqa: BLE001 - a dead browser cannot be asked
-                logger.debug("Browser %s did not shut down cleanly: %s", session.name, e)
+                logger.debug("Browser %s did not shut down cleanly: %s", session.name, str(e))
         try:
             session.container.remove(force=True)
             logger.info("Stopped %s session %s", session.kind, session.name)
         except Exception as e:  # noqa: BLE001
             if not _container_gone(e):
-                logger.warning("Could not remove container %s: %s", session.name, e)
+                logger.warning("Could not remove container %s: %s", session.name, str(e))
 
     def _remove_orphans(self, uid: str, kind: str) -> None:
         """Containers of this user and kind the table does not know (a crashed bot's) go first:
@@ -1283,7 +1287,7 @@ class SessionManager:
         try:
             found = self.docker.containers.list(all=True, filters={"label": [f"{LABEL_KIND}={kind}", f"{LABEL_USER}={uid}"]})
         except Exception as e:  # noqa: BLE001
-            logger.warning("Could not list leftover %s containers of %s: %s", kind, uid, e)
+            logger.warning("Could not list leftover %s containers of %s: %s", kind, uid, str(e))
             return
         with self._lock:
             known = {s.name for s in self._sessions.values()}
@@ -1294,7 +1298,7 @@ class SessionManager:
                 container.remove(force=True)
                 logger.info("Removed leftover container %s", getattr(container, "name", "?"))
             except Exception as e:  # noqa: BLE001
-                logger.warning("Could not remove leftover container %s: %s", getattr(container, "name", "?"), e)
+                logger.warning("Could not remove leftover container %s: %s", getattr(container, "name", "?"), str(e))
 
     # ---- the shell ---------------------------------------------------------------------------
 
@@ -1333,19 +1337,20 @@ class SessionManager:
                 code, output = self._exec_raw(session, command, seconds)
             except _ExecLost as lost:
                 if _container_gone(lost.error):
-                    logger.warning("Sandbox session %s went away while a command ran (%s)", session.name, lost.error)
+                    logger.warning("Sandbox session %s went away while a command ran (%s)", session.name,
+                                   content_log.error(lost.error))
                     self._discard(session)
                     return CLOSED_WHILE_RUNNING, None
-                logger.error("Command in %s failed after it started: %s", session.name, lost.error)
+                logger.error("Command in %s failed after it started: %s", session.name, content_log.error(lost.error))
                 return f"Error executing command: {lost.error}", None
             except Exception as e:  # noqa: BLE001
                 if _container_gone(e):
-                    logger.warning("Sandbox session %s is gone (%s)", session.name, e)
+                    logger.warning("Sandbox session %s is gone (%s)", session.name, content_log.error(e))
                     self._discard(session)
                     if attempt == 0:
                         continue  # the command never started: run it in a fresh session
                     return "Error: the sandbox session stopped unexpectedly; try again.", None
-                logger.error("Command in %s failed: %s", session.name, e)
+                logger.error("Command in %s failed: %s", session.name, content_log.error(e))
                 return f"Error executing command: {e}", None
             finally:
                 self._release(session)
@@ -1397,7 +1402,7 @@ class SessionManager:
             try:
                 answer = socket_request(self._socket_path(uid), request, timeout)
             except _NotDelivered as e:
-                logger.warning("Browser %s unreachable (%s)", session.name, e)
+                logger.warning("Browser %s unreachable (%s)", session.name, str(e))
                 self._discard(session)
                 if attempt == 0:
                     continue
@@ -1408,7 +1413,7 @@ class SessionManager:
                 return {"ok": False, "error": f"Error: the browser did not answer within {timeout:g} seconds and was "
                                               "stopped; it will restart on the next action."}
             except (OSError, ValueError) as e:
-                logger.warning("Browser %s stopped during %s: %s", session.name, action, e)
+                logger.warning("Browser %s stopped during %s: %s", session.name, action, str(e))
                 self._discard(session)
                 return {"ok": False, "error": BROWSER_DIED}
             finally:
@@ -1437,7 +1442,7 @@ class SessionManager:
                 try:
                     final = move_download(self._browser_dir(uid) / "downloads", self._user_dir(uid) / "downloads", name)
                 except (OSError, ValueError) as e:
-                    logger.warning("Could not move the download %r of %s: %s", name, uid, e)
+                    logger.warning("Could not move a download of %s: %s", uid, content_log.error(e))
                     reason = getattr(e, "strerror", None) or str(e)
                     error = f"the download could not be saved: {reason}"[:500]
                     kept = {k: change[k] for k in ("download_id", "url") if k in change}
@@ -1457,7 +1462,7 @@ class SessionManager:
             try:
                 move_download(private, self._user_dir(uid) / "downloads", name)
             except (OSError, ValueError) as e:
-                logger.info("Dropped the leftover download %r of %s: %s", name, uid, e)
+                logger.info("Dropped a leftover download of %s: %s", uid, content_log.error(e))
 
     def _control(self, session: Session, action: str, timeout: float) -> dict | None:
         """A control request to a running browser (no start, no activity); None when it failed.
@@ -1472,7 +1477,7 @@ class SessionManager:
             self._discard(session)
             return None
         except (OSError, ValueError) as e:
-            logger.debug("Browser %s: %s failed: %s", session.name, action, e)
+            logger.debug("Browser %s: %s failed: %s", session.name, action, str(e))
             return None
         finally:
             self._release(session, touch=False)
@@ -1603,7 +1608,7 @@ class SessionManager:
                         shutil.rmtree(profile)
                     deleted = True
                 except OSError as e:
-                    logger.error("Could not delete the browser profile of %s: %s", uid, e)
+                    logger.error("Could not delete the browser profile of %s: %s", uid, str(e))
                     deleted = False
         self._forget_warning_if_idle(uid)
         return deleted
@@ -1626,7 +1631,7 @@ class SessionManager:
         try:
             state = apply_egress_filter(self.subnet, EGRESS_FILTER, self._egress_runner, recheck=True)
         except Exception as e:  # noqa: BLE001 - a custom runner may raise
-            logger.warning("Sandbox egress filter check failed: %s", e)
+            logger.warning("Sandbox egress filter check failed: %s", str(e))
             state = "failed"
         self.egress_state = state
         if state == "on":
@@ -1736,7 +1741,7 @@ class SessionManager:
         try:
             found = self.docker.containers.list(all=True, filters={"label": LABEL_KIND})
         except Exception as e:  # noqa: BLE001
-            logger.warning("Could not list leftover sandbox containers: %s", e)
+            logger.warning("Could not list leftover sandbox containers: %s", str(e))
             return 0
         with self._lock:
             known = {s.name for s in self._sessions.values()}
@@ -1758,7 +1763,7 @@ class SessionManager:
                 removed += 1
                 logger.info("Removed leftover sandbox container %s", name)
             except Exception as e:  # noqa: BLE001
-                logger.warning("Could not remove leftover sandbox container %s: %s", name, e)
+                logger.warning("Could not remove leftover sandbox container %s: %s", name, str(e))
         return removed
 
     def shutdown_all(self) -> None:

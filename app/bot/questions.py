@@ -56,6 +56,7 @@ from aiogram.types import (
     RichMessageButton,
 )
 
+import content_log
 from bot import rich as rich_render
 from bot.ui import is_not_modified
 
@@ -402,7 +403,7 @@ async def _send(sender, pending: PendingQuestion) -> Message:
             if rich_render.is_unsupported_error(e):
                 rich_render.mark_unavailable(str(e))
             else:
-                logger.warning("Rich question rejected (%s); sending it with an inline keyboard", e)
+                logger.warning("Rich question rejected (%s); sending it with an inline keyboard", content_log.error(e))
                 if _about_buttons(e):
                     rich_render.mark_buttons_unavailable(str(e))
     pending.rich = False
@@ -429,13 +430,13 @@ async def show_outcome(sender, pending: PendingQuestion, line: str, message) -> 
         except TelegramBadRequest as e:
             if is_not_modified(e):
                 return
-            logger.warning("Rich question edit rejected (%s); trying plain text", e)
+            logger.warning("Rich question edit rejected (%s); trying plain text", content_log.error(e))
         except Exception as e:  # noqa: BLE001 - best effort
-            logger.warning("Rich question edit failed (%s); trying plain text", e)
+            logger.warning("Rich question edit failed (%s); trying plain text", content_log.error(e))
     try:
         await sender.edit_text(message, final_text(pending, line), markdown=False)
     except Exception as e:  # noqa: BLE001 - edit_text never raises, but a stand-in sender might
-        logger.warning("Question edit failed: %s", e)
+        logger.warning("Question edit failed: %s", content_log.error(e))
 
 
 async def expire_message(bot, message: Message) -> None:
@@ -454,7 +455,7 @@ async def expire_message(bot, message: Message) -> None:
         )
     except Exception as e:  # noqa: BLE001
         if not is_not_modified(e):
-            logger.debug("Could not remove the buttons of an expired question: %s", e)
+            logger.debug("Could not remove the buttons of an expired question: %s", content_log.error(e))
 
 
 async def ask(sender, question: str, options: list[str], timeout: float) -> Answer | None:

@@ -494,3 +494,69 @@ def estimate_video_cost(model: str, seconds: float) -> float | None:
     """USD estimate for ``seconds`` of generated video, or None when the model has no price."""
     price = VIDEO_PRICES_PER_SECOND.get(model)
     return None if price is None else seconds * price
+
+
+# ---------------------------------------------------------------------------
+# Other paid services, in USD (list prices, December 2026), so that the spending limits
+# (bot/spend.py) see them too. Not covered: SMS (the price depends on the country),
+# embeddings (fractions of a cent a month), S3 storage and the server itself.
+# ---------------------------------------------------------------------------
+WHISPER_USD_PER_MINUTE = 0.006
+TTS_USD_PER_1K_CHARS = 0.10  # ElevenLabs Multilingual v2, pay as you go
+TAVILY_USD_PER_CREDIT = 0.008  # a basic search is one credit, an advanced one two
+# Perplexity reports the price of each call (usage.cost.total_cost); this is used when it does not.
+PERPLEXITY_USD_PER_CALL = 0.05
+
+# What a single call of an expensive tool may cost, set aside before it starts: with less than
+# this left in the budget it is refused. The real cost is recorded afterwards.
+IMAGE_HOLD_USD = 0.20  # one picture at a high quality, or one GIF
+STORY_HOLD_USD = 0.40  # as many pictures as the story takes
+SUBAGENT_HOLD_USD = {"main": 0.10, "fast": 0.02}  # the two model calls a subagent makes before it can be ended
+LAYER_HOLD_USD = {"1K": 0.034, "2K": 0.050, "4K": 0.113}  # per picture of GEMINI_LAYER_MODEL
+_VIDEO_TOOLS = ("video_generator", "image_to_video_generator", "video_from_reference_images",
+                "video_interpolation_generator", "video_extension_generator")
+
+
+def _count(value, default: int, most: int) -> int:
+    """How many pictures a tool argument asks for: a number, a numeric string or a list of names."""
+    if isinstance(value, (list, tuple)):
+        value = len(value)
+    try:
+        return min(most, max(1, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def estimate_tool_cost(tool_name: str, tool_args: dict | None = None) -> float:
+    """USD to set aside for one call of ``tool_name``; 0 for tools that cost nothing worth holding."""
+    args = tool_args if isinstance(tool_args, dict) else {}
+    if tool_name in _VIDEO_TOOLS:
+        seconds = VEO_EXTENSION_SECONDS if tool_name == "video_extension_generator" else VEO_DEFAULT_SECONDS
+        return seconds * VIDEO_PRICES_PER_SECOND.get(VEO_MODEL, max(VIDEO_PRICES_PER_SECOND.values()))
+    if tool_name == "generate_image":
+        return IMAGE_HOLD_USD * _count(args.get("variants"), 1, IMAGE_MAX_VARIANTS)
+    if tool_name == "generate_animation" or (tool_name == "edit_animation" and args.get("edit_prompt")):
+        return IMAGE_HOLD_USD  # other GIF edits only reorder frames and call no model
+    if tool_name == "generate_story_images":
+        return STORY_HOLD_USD
+    if tool_name in ("split_image_layers", "cut_out_objects"):
+        each = LAYER_HOLD_USD.get(str(args.get("size") or "2K").strip().upper(), LAYER_HOLD_USD["2K"])
+        if tool_name == "split_image_layers":
+            elements = args.get("elements")
+            return each * (_count(elements, 5, 5) + 1 if elements else _count(args.get("layers"), 4, 6))
+        return each * _count(args.get("objects"), 1, 6)
+    if tool_name == "deep_research":
+        return 2 * PERPLEXITY_USD_PER_CALL
+    if tool_name == "send_voice_message":
+        return len(str(args.get("text") or "")) / 1000 * TTS_USD_PER_1K_CHARS
+    if tool_name == "run_subagent":
+        return SUBAGENT_HOLD_USD["fast" if args.get("model") == "fast" else "main"]
+    return 0.0
+
+
+def unpriced_models() -> list[str]:
+    """Configured models without a price above: their use is recorded, but costs $0 for the budgets."""
+    images = {b.model for b in (*IMAGE_BACKENDS.values(), *ANIMATION_BACKENDS.values())} | {GEMINI_IMAGE_MODEL_PRO, GEMINI_LAYER_MODEL}
+    tokens = {ANTHROPIC_MODEL, ANTHROPIC_MODEL_FAST, OPENAI_MODEL, VIDEO_FRAMES_MODEL}
+    videos = {VEO_MODEL} if VIDEO_TOOLS_ENABLED else set()
+    return sorted((tokens - set(MODEL_PRICES)) | (images - set(IMAGE_TOKEN_PRICES)) | (videos - set(VIDEO_PRICES_PER_SECOND)))

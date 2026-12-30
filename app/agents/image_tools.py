@@ -28,6 +28,11 @@ newer than some deployed SDKs and accounts, so an optional knob the provider ref
 dropped (and remembered), an unverified quality tier falls back once and a size the
 model refuses is replaced once by a standard one, instead of failing the turn.
 
+The pictures live in the sandbox's workspace, so they are opened and written through
+``safe_files``; converted uploads and drawn marks are private temporary files outside it.
+What a call cost is recorded the moment the provider answered (``_billed``), also when the
+user stopped the turn meanwhile. The log names engines, models and errors, never prompts.
+
 See docs/image-consolidation-design.md and docs/image-2.6-animations.md;
 docs/image-pipeline.md describes what the consolidation replaced.
 """
@@ -36,15 +41,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import logging
 import math
 import os
 import re
+import tempfile
 import time
 import uuid
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, BinaryIO, Callable, Dict, Iterable, List
 
 import PIL.Image
 import PIL.ImageChops
@@ -54,7 +61,10 @@ import PIL.ImageOps
 from google import genai
 from google.genai import types
 
+import content_log
+import safe_files
 from agents import animation as anim
+from bot.spend import paid_request
 from models import (
     DEFAULT_IMAGE_ENGINE,
     GEMINI_LAYER_MODEL,
@@ -152,7 +162,8 @@ def genai_client():
     Nano Banana 3's ``imageConfig.background`` / ``task`` and ``Part.imageMetadata`` exist on
     v1beta only, and google-genai 3.x defaults the Gemini API to v1 (1.x used v1beta).
     """
-    return genai.Client(api_key=os.getenv("GOOGLE_API_KEY"), http_options=types.HttpOptions(api_version="v1beta"))
+    options = types.HttpOptions(api_version="v1beta", timeout=LAYER_TIMEOUT_MS)  # the SDK itself waits forever
+    return genai.Client(api_key=os.getenv("GOOGLE_API_KEY"), http_options=options)
 
 
 def response_parts(response) -> list:
@@ -193,7 +204,7 @@ def no_image_reason(response) -> str:
 
 def describe_alpha(path: Path) -> Dict[str, Any]:
     """Size, transparency and where the visible content sits (fractions of the canvas)."""
-    with PIL.Image.open(path) as img:
+    with safe_files.open_read(path) as f, PIL.Image.open(f) as img:
         img.load()
         width, height = img.size
         info: Dict[str, Any] = {"size": (width, height), "format": (img.format or path.suffix.lstrip(".")).upper()}
@@ -230,7 +241,7 @@ def layer_sheet(paths: List[Path], labels: List[str], out: Path, *, stacked: boo
     resampling = getattr(PIL.Image, "Resampling", PIL.Image)
     opened = []
     for path in paths:
-        with PIL.Image.open(path) as img:
+        with safe_files.open_read(path) as f, PIL.Image.open(f) as img:
             opened.append(img.convert("RGBA"))
     tiles = list(zip(opened, labels))
     if stacked and opened:
@@ -254,7 +265,8 @@ def layer_sheet(paths: List[Path], labels: List[str], out: Path, *, stacked: boo
         top = (index // columns) * (SHEET_TILE + label_height)
         sheet.paste(tile.convert("RGB"), (left, top + label_height + (SHEET_TILE - thumb.height) // 2))
         draw.text(((index % columns) * SHEET_TILE + 6, top + 4), label[:44], fill=(0, 0, 0))
-    sheet.save(out, format="PNG", optimize=True)
+    with safe_files.open_write(out) as f:
+        sheet.save(f, format="PNG", optimize=True)
     return out
 
 
@@ -508,6 +520,13 @@ def parse_regions(regions) -> List[tuple[float, float, float, float, str]]:
     return marks
 
 
+def _open_upload(path: Path) -> BinaryIO:
+    """A picture opened for an SDK upload, which takes the file name and the MIME type from ``name``."""
+    handle = safe_files.open_read(path)
+    handle.raw.name = path.name
+    return handle
+
+
 class ImageTools:
     def __init__(self, user_id: str, sender, settings: Dict[str, Any] | None = None) -> None:
         """
@@ -520,9 +539,7 @@ class ImageTools:
         self.sender = sender
         self.settings = dict(settings or {})
         self.base_path = Path("./data") / str(user_id)
-        self.base_path.mkdir(parents=True, exist_ok=True)
-        self.images_path = self.base_path / "images"
-        self.images_path.mkdir(parents=True, exist_ok=True)
+        self.images_path = safe_files.ensure_dir(self.base_path / "images")
         self.trace = None  # agents.trace.ToolTrace of the current turn, set by ChainOfThoughtAgent
         self.tools_schema = self._build_schema()
 
@@ -855,7 +872,19 @@ class ImageTools:
         from agents.paths import resolve_under
 
         resolved = resolve_under(self.base_path, image_path, fallback_dirs=fallback_dirs)
-        return resolved if resolved is not None and resolved.is_file() else None
+        return resolved if resolved is not None and safe_files.is_file(resolved) else None
+
+    def _new_file(self, name: str, folder: str = "images") -> Path:
+        """Where a result is written; its folder is a real one again if something replaced it meanwhile."""
+        return safe_files.ensure_dir(self.base_path / folder) / name
+
+    @staticmethod
+    def _temp_file(suffix: str, temp_paths: List[Path]) -> Path:
+        """An empty private file outside the workspace, removed by ``_cleanup``."""
+        fd, name = tempfile.mkstemp(prefix="gall-", suffix=suffix)
+        os.close(fd)
+        temp_paths.append(Path(name))
+        return temp_paths[-1]
 
     def _prepare_input(self, image_path: Path, temp_paths: List[Path]) -> Path:
         """The file to upload: the original when the provider takes it, a converted copy otherwise.
@@ -866,7 +895,7 @@ class ImageTools:
         """
         limit = _env_int("MAX_IMAGE_RESOLUTION_EDIT", 4096)
         try:
-            with PIL.Image.open(image_path) as img:
+            with safe_files.open_read(image_path) as f, PIL.Image.open(f) as img:
                 needs_resize = limit > 0 and max(img.size) > limit
                 needs_convert = (img.format or "").upper() not in UPLOADABLE_FORMATS
                 if not (needs_resize or needs_convert):
@@ -876,26 +905,26 @@ class ImageTools:
                     img.thumbnail((limit, limit), getattr(PIL.Image, "Resampling", PIL.Image).LANCZOS)
                 keeps_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
                 suffix, fmt, options = ("png", "PNG", {}) if keeps_alpha else ("jpg", "JPEG", {"quality": 95})
-                temp_path = self.images_path / f"edit_input_{uuid.uuid4().hex[:8]}.{suffix}"
-                temp_paths.append(temp_path)
-                img.convert("RGBA" if keeps_alpha else "RGB").save(temp_path, format=fmt, optimize=True, **options)
+                temp_path = self._temp_file(f".{suffix}", temp_paths)
+                with safe_files.open_write(temp_path) as out:
+                    img.convert("RGBA" if keeps_alpha else "RGB").save(out, format=fmt, optimize=True, **options)
                 return temp_path
         except Exception as e:  # noqa: BLE001 - an unreadable input is the provider's problem to report
-            logger.warning("Could not prepare %s for editing, sending the original: %s", image_path, e)
+            logger.warning("Could not prepare a %s for editing, sending the original: %s", image_path.suffix or "file", content_log.error(e))
             return image_path
 
     def _cleanup(self, temp_paths: List[Path]) -> None:
         for path in temp_paths:
             try:
-                path.unlink(missing_ok=True)
+                safe_files.unlink(path)
             except OSError as e:
-                logger.warning("Could not remove temporary image %s: %s", path, e)
+                logger.warning("Could not remove a temporary image: %s", e)
 
     async def _deliver(self, data: bytes, *, prefix: str, fmt: str, caption: str) -> Path:
         """Write the bytes with a truthful extension and send them once, as a document."""
         extension = extension_for(data, fallback=fmt)
-        path = self.images_path / f"{prefix}_{uuid.uuid4().hex[:8]}.{extension}"
-        await asyncio.to_thread(path.write_bytes, data)
+        path = self._new_file(f"{prefix}_{uuid.uuid4().hex[:8]}.{extension}")
+        await asyncio.to_thread(safe_files.write_bytes, path, data)
         await self.sender.send_document(str(path), caption=caption)
         return path
 
@@ -1029,7 +1058,7 @@ class ImageTools:
                     size=size, variants=variants, fmt=fmt, caption=caption, temp_paths=temp_paths,
                 )
         except Exception as e:  # noqa: BLE001 - one failed image must not end the turn
-            logger.exception("Image %s failed (engine=%s model=%s): %s", operation, backend.engine, backend.model, e)
+            self._log_failure(f"Image not {operation}, engine {backend.engine}", backend.model, e)
             verb = operation[:-1] if operation.endswith("ed") else operation
             return f"Error: could not {verb} the image with {backend.model}: {e}{_sdk_hint(e)}"
         finally:
@@ -1045,6 +1074,28 @@ class ImageTools:
         )
 
     # ---- providers -------------------------------------------------------
+    @staticmethod
+    def _log_failure(what: str, model: str, error: BaseException) -> None:
+        # No traceback by default: its last line is the provider's message, which can quote the prompt.
+        logger.error("%s (%s): %s", what, model, content_log.error(error), exc_info=error if content_log.enabled() else None)
+
+    @staticmethod
+    async def _billed(record: Callable[[Any], None], call: Callable[..., Any], *args, **kwargs) -> Any:
+        """A paid ``call`` in a worker thread; ``record(result)`` runs on the loop as soon as it returned.
+
+        A stopped turn cannot interrupt the thread: the provider finishes and bills the call although
+        nobody waits for the result any more, so its cost must not depend on the turn getting there.
+        """
+        loop = asyncio.get_running_loop()
+
+        def run():
+            with paid_request():
+                result = call(*args, **kwargs)
+                loop.call_soon_threadsafe(record, result)
+                return result
+
+        return await asyncio.to_thread(run)
+
     def _optional_knobs(self, backend: ImageBackend, *, editing: bool, complexity: str | None = None) -> Dict[str, Any]:
         """The droppable knobs this model takes, minus any it refused earlier in this process."""
         knobs: Dict[str, Any] = {SAFETY_IDENTIFIER_PARAM: self.safety_identifier}
@@ -1096,27 +1147,33 @@ class ImageTools:
             }
             if not prepared:
                 return openai_client().images.generate(**kwargs)
-            opened = [open(p, "rb") for p in prepared]
+            opened: List[BinaryIO] = []
             try:
+                for path in prepared:
+                    opened.append(_open_upload(path))
                 kwargs["image"] = opened[0] if len(opened) == 1 else list(opened)
                 if knobs.get(MARKUP_PARAM):
-                    opened.append(open(knobs[MARKUP_PARAM], "rb"))
+                    opened.append(_open_upload(knobs[MARKUP_PARAM]))
                     kwargs[MARKUP_PARAM] = opened[-1]
                 return openai_client().images.edit(**kwargs)
             finally:
                 for handle in opened:
                     handle.close()
 
+        def _record(result) -> None:
+            self._record_usage(model, getattr(result, "usage", None))
+            self._record_svg_usage(getattr(result, "svg_usage", None))
+
         failure: BaseException | None = None
         for _ in range(len(opts) + 3):
             try:
-                result = await asyncio.to_thread(_call, used_quality, used_size, dict(opts))
+                result = await self._billed(_record, _call, used_quality, used_size, dict(opts))
                 break
             except Exception as e:  # noqa: BLE001 - classified below, re-raised when it is not a knob
                 failure = e
                 dropped = next((k for k in opts if is_parameter_rejection(e, k)), None)
                 if dropped:
-                    logger.warning("%s refused %s, retrying without it: %s", model, dropped, e)
+                    logger.warning("%s refused %s, retrying without it: %s", model, dropped, content_log.error(e))
                     opts.pop(dropped)
                     if says_unsupported(e):
                         remember_unsupported(model, dropped)
@@ -1124,12 +1181,14 @@ class ImageTools:
                         notes.append(f"{model} refused '{dropped}' ({_short(e)}); the request ran without it.")
                     continue
                 if used_quality in ("xhigh", "max") and is_quality_rejection(e):
-                    logger.warning("Quality %r refused by %s, retrying at %s: %s", used_quality, model, IMAGE_QUALITY_FALLBACK, e)
+                    logger.warning(
+                        "Quality %r refused by %s, retrying at %s: %s", used_quality, model, IMAGE_QUALITY_FALLBACK, content_log.error(e)
+                    )
                     notes.append(f"Quality '{quality}' is not supported by {model}; used '{IMAGE_QUALITY_FALLBACK}' instead.")
                     used_quality = IMAGE_QUALITY_FALLBACK
                     continue
                 if size_fallback and refused_size is None and used_size != size_fallback and is_parameter_rejection(e, "size"):
-                    logger.warning("Size %s refused by %s, retrying at %s: %s", used_size, model, size_fallback, e)
+                    logger.warning("Size %s refused by %s, retrying at %s: %s", used_size, model, size_fallback, content_log.error(e))
                     notes.append(f"Size {used_size} is not accepted by {model}; used {size_fallback} instead.")
                     refused_size, used_size = used_size, size_fallback
                     continue
@@ -1138,8 +1197,6 @@ class ImageTools:
             raise failure if failure is not None else RuntimeError("the image request was not sent")
         if refused_size:
             remember_unsupported(model, f"size={refused_size}")
-        self._record_usage(model, getattr(result, "usage", None))
-        self._record_svg_usage(getattr(result, "svg_usage", None))
         return result, used_quality, used_size, notes
 
     async def _openai_images(
@@ -1151,7 +1208,7 @@ class ImageTools:
         prepared = [await asyncio.to_thread(self._prepare_input, p, temp_paths) for p in inputs]
         optional = self._optional_knobs(backend, editing=bool(prepared), complexity=complexity)
         if prepared and (boxes or marked):
-            optional[MARKUP_PARAM] = str(await asyncio.to_thread(self._build_markup, prepared[0], marked, list(boxes), temp_paths))
+            optional[MARKUP_PARAM] = await asyncio.to_thread(self._build_markup, prepared[0], marked, list(boxes), temp_paths)
 
         result, used_quality, used_size, notes = await self._openai_request(
             backend, prompt=prompt, prepared=prepared, quality=quality, size=pixel_size, n=variants, fmt=fmt,
@@ -1178,13 +1235,13 @@ class ImageTools:
         ``target``. ``boxes`` are outlined on top (fractions 0-1 of the image, or pixels).
         """
         resampling = getattr(PIL.Image, "Resampling", PIL.Image)
-        with PIL.Image.open(target) as img:
+        with safe_files.open_read(target) as f, PIL.Image.open(f) as img:
             base = PIL.ImageOps.exif_transpose(img).convert("RGB")
         width, height = base.size
         overlay = PIL.Image.new("RGBA", base.size, (0, 0, 0, 0))
 
         if marked is not None:
-            with PIL.Image.open(marked) as source:
+            with safe_files.open_read(marked) as f, PIL.Image.open(f) as source:
                 drawn = PIL.ImageOps.exif_transpose(source)
                 drawn.load()
             if _has_transparency(drawn):
@@ -1215,9 +1272,9 @@ class ImageTools:
 
         if overlay.getchannel("A").getextrema()[0] == 255:
             raise ValueError("the markup covers the whole image; mark only the area to change")
-        path = self.images_path / f"markup_{uuid.uuid4().hex[:8]}.png"
-        temp_paths.append(path)
-        overlay.save(path, format="PNG")
+        path = self._temp_file(".png", temp_paths)
+        with safe_files.open_write(path) as out:
+            overlay.save(out, format="PNG")
         return path
 
     def _record_usage(self, model: str, usage) -> None:
@@ -1286,6 +1343,12 @@ class ImageTools:
         except Exception as e:  # noqa: BLE001
             logger.warning("Could not record image usage for %s: %s", model, e)
 
+    async def _gemini_call(self, model: str, contents, config) -> Any:
+        return await self._billed(
+            lambda response: self._record_gemini_usage(model, response),
+            genai_client().models.generate_content, model=model, contents=contents, config=config,
+        )
+
     async def _gemini_images(self, backend, *, prompt, inputs, quality, aspect_ratio, size, variants, fmt, caption, temp_paths):
         """Gemini has no quality knob and returns parts, so variants are separate calls."""
         config = types.GenerateContentConfig(
@@ -1297,14 +1360,12 @@ class ImageTools:
         try:
             for path in inputs:
                 prepared = await asyncio.to_thread(self._prepare_input, path, temp_paths)
-                opened.append(await asyncio.to_thread(PIL.Image.open, prepared))
+                data = await asyncio.to_thread(safe_files.read_bytes, prepared)
+                opened.append(PIL.Image.open(io.BytesIO(data)))
             contents = [*opened, prompt] if opened else [prompt]
             reasons: List[str] = []
             for index in range(1, variants + 1):
-                response = await asyncio.to_thread(
-                    genai_client().models.generate_content, model=backend.model, contents=contents, config=config
-                )
-                self._record_gemini_usage(backend.model, response)
+                response = await self._gemini_call(backend.model, contents, config)
                 delivered = await self._collect_parts(
                     response, backend=backend, fmt=fmt,
                     caption=self._caption(caption, backend, quality, size, index, variants),
@@ -1337,18 +1398,16 @@ class ImageTools:
         style = str(style or "3d digital art")
         started = time.monotonic()
         try:
-            response = await asyncio.to_thread(
-                genai_client().models.generate_content,
-                model=backend.model,
-                contents=f"Generate a story about {prompt} in a {style} style. For each scene, generate an image.",
-                config=types.GenerateContentConfig(response_modalities=["Text", "Image"]),
+            response = await self._gemini_call(
+                backend.model,
+                f"Generate a story about {prompt} in a {style} style. For each scene, generate an image.",
+                types.GenerateContentConfig(response_modalities=["Text", "Image"]),
             )
-            self._record_gemini_usage(backend.model, response)
             saved = await self._collect_parts(
                 response, backend=backend, fmt="png", caption="Story illustration", send_text=True
             )
         except Exception as e:  # noqa: BLE001
-            logger.exception("Story generation failed (%s): %s", backend.model, e)
+            self._log_failure("Story generation failed", backend.model, e)
             return f"Error: could not generate the story with {backend.model}: {e}"
         return self._result(
             backend=backend, operation="told", saved=saved, quality="auto",
@@ -1374,33 +1433,26 @@ class ImageTools:
     async def _input_part(self, path: Path, temp_paths: List[Path]) -> types.Part:
         """The picture as an inline part, converted or downscaled only when it has to be."""
         prepared = await asyncio.to_thread(self._prepare_input, path, temp_paths)
-        data = await asyncio.to_thread(prepared.read_bytes)
+        data = await asyncio.to_thread(safe_files.read_bytes, prepared)
         return types.Part.from_bytes(data=data, mime_type=INPUT_MIME_TYPES.get(extension_for(data, "jpg"), "image/jpeg"))
 
     def _marked_copy(self, path: Path, boxes: List[tuple], temp_paths: List[Path]) -> Path:
         """A copy of the picture (as displayed) with the regions outlined in red, for the model to find them."""
         overlay = self._build_markup(path, None, boxes, temp_paths)
-        with PIL.Image.open(path) as img:
+        with safe_files.open_read(path) as f, PIL.Image.open(f) as img:
             base = PIL.ImageOps.exif_transpose(img).convert("RGBA")
-        with PIL.Image.open(overlay) as marks:
+        with safe_files.open_read(overlay) as f, PIL.Image.open(f) as marks:
             base.alpha_composite(marks.convert("RGBA"))
-        out = self.images_path / f"marked_input_{uuid.uuid4().hex[:8]}.jpg"
-        temp_paths.append(out)
-        base.convert("RGB").save(out, format="JPEG", quality=92)
-        return out
-
-    async def _nano_banana(self, contents: list, config) -> Any:
-        response = await asyncio.to_thread(
-            genai_client().models.generate_content, model=GEMINI_LAYER_MODEL, contents=contents, config=config
-        )
-        self._record_gemini_usage(GEMINI_LAYER_MODEL, response)
-        return response
+        marked = self._temp_file(".jpg", temp_paths)
+        with safe_files.open_write(marked) as out:
+            base.convert("RGB").save(out, format="JPEG", quality=92)
+        return marked
 
     async def _save_pieces(self, images: List[bytes], stem: str, start: int) -> List[Path]:
         paths = []
         for index, data in enumerate(images, start=start):
-            path = self.images_path / f"{stem}_{index}.{extension_for(data, 'png')}"
-            await asyncio.to_thread(path.write_bytes, data)
+            path = self._new_file(f"{stem}_{index}.{extension_for(data, 'png')}")
+            await asyncio.to_thread(safe_files.write_bytes, path, data)
             paths.append(path)
         return paths
 
@@ -1409,9 +1461,9 @@ class ImageTools:
 
     async def _sheet(self, paths: List[Path], labels: List[str], stem: str, *, stacked: bool) -> Path | None:
         try:
-            return await asyncio.to_thread(layer_sheet, paths, labels, self.images_path / f"{stem}_sheet.png", stacked=stacked)
+            return await asyncio.to_thread(layer_sheet, paths, labels, self._new_file(f"{stem}_sheet.png"), stacked=stacked)
         except Exception as e:  # noqa: BLE001 - the pieces are delivered without a preview
-            logger.warning("Could not draw the preview sheet %s: %s", stem, e)
+            logger.warning("Could not draw the preview sheet %s: %s", stem, content_log.error(e))
             return None
 
     def _sheet_line(self, sheet: Path | None) -> str:
@@ -1447,9 +1499,9 @@ class ImageTools:
         temp_paths: List[Path] = []
         try:
             picture = await self._input_part(path, temp_paths)
-            response = await self._nano_banana([picture, layer_prompt(names, count)], config)
+            response = await self._gemini_call(GEMINI_LAYER_MODEL, [picture, layer_prompt(names, count)], config)
         except Exception as e:  # noqa: BLE001 - one failed call must not end the turn
-            logger.exception("Layer split failed (%s): %s", GEMINI_LAYER_MODEL, e)
+            self._log_failure("Layer split failed", GEMINI_LAYER_MODEL, e)
             return f"Error: could not split the picture with {GEMINI_LAYER_MODEL}: {e}{nano_banana_hint(e)}"
         finally:
             self._cleanup(temp_paths)
@@ -1524,9 +1576,9 @@ class ImageTools:
                 marked = await asyncio.to_thread(self._marked_copy, path, boxes, temp_paths)
                 contents.append(await self._input_part(marked, temp_paths))
             contents.append(cutout_prompt(names, placement, marked=bool(boxes)))
-            response = await self._nano_banana(contents, config)
+            response = await self._gemini_call(GEMINI_LAYER_MODEL, contents, config)
         except Exception as e:  # noqa: BLE001
-            logger.exception("Cut-out failed (%s): %s", GEMINI_LAYER_MODEL, e)
+            self._log_failure("Cut-out failed", GEMINI_LAYER_MODEL, e)
             return f"Error: could not cut out the objects with {GEMINI_LAYER_MODEL}: {e}{nano_banana_hint(e)}"
         finally:
             self._cleanup(temp_paths)
@@ -1580,7 +1632,7 @@ class ImageTools:
             info = anim.read_gif(path)
             return info, anim.frame_sheet(info, path.with_name(f"{path.stem}_frames.png"))
         except Exception as e:  # noqa: BLE001 - the GIF is still delivered without a sheet
-            logger.warning("Could not read back the animation %s: %s", path, e)
+            logger.warning("Could not read back the animation: %s", content_log.error(e))
             return None, None
 
     def _animation_caption(self, base: str, backend: ImageBackend | None, quality: str | None, info: anim.Animation | None) -> str:
@@ -1680,7 +1732,7 @@ class ImageTools:
                 size_fallback=GIF_SIZE_FALLBACK,
             )
         except Exception as e:  # noqa: BLE001 - one failed animation must not end the turn
-            logger.exception("Animation failed (model=%s): %s", backend.model, e)
+            self._log_failure("Animation failed", backend.model, e)
             return self._animation_error(e, backend, bool(resolved))
         finally:
             self._cleanup(temp_paths)
@@ -1695,8 +1747,8 @@ class ImageTools:
                 f"{backend.model} returned a still {path.suffix.lstrip('.')} image instead of a GIF (GIF output may not be "
                 f"enabled for this account yet). It was delivered as a file. Saved: {self._rel(path)}"
             )
-        path = self.images_path / f"{backend.prefix}_{uuid.uuid4().hex[:8]}.gif"
-        await asyncio.to_thread(path.write_bytes, data)
+        path = self._new_file(f"{backend.prefix}_{uuid.uuid4().hex[:8]}.gif")
+        await asyncio.to_thread(safe_files.write_bytes, path, data)
         info, sheet = await asyncio.to_thread(self._describe_animation, path)
         await self._send_animation(path, self._animation_caption(caption, backend, used_quality, info))
         operation = "Animated the given picture" if resolved else "Made an animated GIF"
@@ -1711,8 +1763,7 @@ class ImageTools:
         backend = resolve_image_backend(self.pref_engine)
         if backend.provider != "openai":
             backend = resolve_image_backend(DEFAULT_IMAGE_ENGINE)
-        frame_path = self.images_path / f"frame_input_{uuid.uuid4().hex[:8]}.png"
-        temp_paths.append(frame_path)
+        frame_path = self._temp_file(".png", temp_paths)
         await asyncio.to_thread(animation.frames[index].save, frame_path, "PNG")
         w, h = animation.size
         pixel_size = resolve_pixel_size("1K", f"{w}:{h}")
@@ -1732,8 +1783,6 @@ class ImageTools:
             raise anim.AnimationError(f"{backend.model} returned no picture for frame {index + 1}")
 
         def _fit() -> anim.Animation:
-            import io
-
             with PIL.Image.open(io.BytesIO(base64.b64decode(items[0].b64_json))) as img:
                 img.load()
                 return anim.replace_frame(animation, index, img)
@@ -1781,8 +1830,7 @@ class ImageTools:
         try:
             gif_source = source
             if is_video:
-                gif_source = self.images_path / f".convert_{uuid.uuid4().hex[:8]}.gif"
-                temp_paths.append(gif_source)
+                gif_source = self._temp_file(".gif", temp_paths)
                 await asyncio.to_thread(anim.video_to_gif, source, gif_source)
                 applied.append(f"made from the first {anim.VIDEO_GIF_MAX_SECONDS} s of the video at {anim.VIDEO_GIF_FPS} fps")
             animation = await asyncio.to_thread(anim.read_gif, gif_source)
@@ -1816,16 +1864,14 @@ class ImageTools:
 
             stem = re.sub(r"(_edit_[0-9a-f]{8})+$", "", source.stem).lstrip(".")[:40] or "animation"
             if any(changes) or is_video:
-                target = self.images_path / f"{stem}_edit_{uuid.uuid4().hex[:8]}.gif"
+                target = self._new_file(f"{stem}_edit_{uuid.uuid4().hex[:8]}.gif")
                 await asyncio.to_thread(anim.write_gif, animation, target)
             else:  # only an MP4 copy was asked for: convert the GIF as it is
                 target = source
             info, sheet = await asyncio.to_thread(self._describe_animation, target)
             caption = str(caption or "Here is your animation")
             if output == "mp4":
-                videos = self.base_path / "videos"
-                videos.mkdir(parents=True, exist_ok=True)
-                mp4 = videos / f"{stem}_{uuid.uuid4().hex[:8]}.mp4"
+                mp4 = self._new_file(f"{stem}_{uuid.uuid4().hex[:8]}.mp4", "videos")
                 await asyncio.to_thread(anim.gif_to_mp4, target, mp4)
                 await self.sender.send_video(str(mp4), caption=caption)
                 applied.append("MP4 copy")
@@ -1836,7 +1882,7 @@ class ImageTools:
         except anim.AnimationError as e:
             return f"Error: {e}."
         except Exception as e:  # noqa: BLE001 - one failed change must not end the turn
-            logger.exception("Animation edit failed (%s): %s", source, e)
+            self._log_failure("Animation edit failed", source.suffix, e)
             return f"Error: could not change the animation: {e}{_sdk_hint(e)}"
         finally:
             self._cleanup(temp_paths)
@@ -1864,7 +1910,7 @@ def _flag(value) -> bool:
 def _closest_ratio(path: Path, ratios: Iterable[str] = IMAGE_ASPECT_RATIOS) -> str:
     """The entry of ``ratios`` closest to a picture's shape (as displayed), 1:1 if unreadable."""
     try:
-        with PIL.Image.open(path) as img:
+        with safe_files.open_read(path) as f, PIL.Image.open(f) as img:
             width, height = PIL.ImageOps.exif_transpose(img).size
     except Exception:  # noqa: BLE001
         return DEFAULT_ASPECT_RATIO
@@ -1877,5 +1923,9 @@ def _closest_ratio(path: Path, ratios: Iterable[str] = IMAGE_ASPECT_RATIOS) -> s
 
 
 def _read_head(path: Path, size: int = 16) -> bytes:
-    with open(path, "rb") as handle:
-        return handle.read(size)
+    """The first bytes, none when the file cannot be read."""
+    try:
+        with safe_files.open_read(path) as handle:
+            return handle.read(size)
+    except OSError:
+        return b""

@@ -174,6 +174,12 @@ async def seed(store, *, agent=True):
     return r1, r2, done, task
 
 
+@pytest.mark.parametrize("result, shown", [("quiet", "quiet (nothing new)"), ("answered", "answered"), ("paused", "skipped, a limit was used up")])
+def test_the_last_run_of_a_task_is_named(result, shown):
+    task = {"text": "Check the news", "type": "agent", "status": "pending", "time": "2030-01-04T06:00:00+00:00", "last_result": result}
+    assert f"Last run: {shown}" in ui.render_info(task, None)
+
+
 async def test_list_groups_reminders_and_tasks_in_local_time(env):
     set_zone("Europe/Berlin")
     r1, r2, _, task = await seed(env)

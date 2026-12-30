@@ -8,7 +8,8 @@ image API and comes back here to be put in place.
 
 Pure functions over files and PIL images, synchronous: callers run them in
 ``asyncio.to_thread``. ffmpeg (already in the bot image for audio and video) converts
-between GIF and video; it is given a hard timeout.
+between GIF and video; it is given a hard timeout and works on private copies, because it
+needs paths and the files are in the sandbox's workspace (``safe_files``).
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ import PIL.Image
 import PIL.ImageDraw
 import PIL.ImageSequence
 
+import safe_files
 from models import GIF_FRAME_MS_MAX, GIF_FRAME_MS_MIN
 
 GIF_MAGIC = (b"GIF87a", b"GIF89a")
@@ -32,6 +34,9 @@ MAX_FRAMES = 150  # a converted video (10 s at 10 fps) or a hand-made GIF, not j
 # a big uploaded GIF is scaled down while it is read rather than filling the bot's memory.
 MAX_TOTAL_PIXELS = 40_000_000
 FFMPEG_TIMEOUT = 120
+# Real media containers only: ffmpeg goes by content, and a playlist, a manifest or a concat script
+# named .mp4 would make it open whatever other files or addresses that lists.
+FFMPEG_FORMATS = "mov,matroska,avi,mpegts,mpeg,flv,asf,ogg,gif"
 # A video turned into a GIF: frames per second, longest side and length kept.
 VIDEO_GIF_FPS, VIDEO_GIF_MAX_SIDE, VIDEO_GIF_MAX_SECONDS = 10, 512, 10
 
@@ -80,7 +85,7 @@ class Animation:
 def read_gif(path: str | Path) -> Animation:
     """Every frame of a GIF, composited (what a viewer shows), with its delay."""
     try:
-        with PIL.Image.open(path) as img:
+        with safe_files.open_read(path) as f, PIL.Image.open(f) as img:
             if (img.format or "").upper() != "GIF":
                 raise AnimationError(f"{Path(path).name} is not a GIF")
             loop = img.info.get("loop")
@@ -119,7 +124,8 @@ def write_gif(animation: Animation, path: str | Path) -> Path:
     options = {"save_all": True, "append_images": frames[1:], "duration": list(animation.durations), "disposal": 2}
     if animation.loop is not None:
         options["loop"] = int(animation.loop)
-    frames[0].save(path, format="GIF", **options)
+    with safe_files.open_write(path) as f:
+        frames[0].save(f, format="GIF", **options)
     return path
 
 
@@ -148,7 +154,8 @@ def frame_sheet(animation: Animation, path: str | Path, max_side: int = 1024) ->
         label = str(index + 1)
         draw.rectangle((x, y, x + 8 + 7 * len(label), y + 14), fill=(0, 0, 0))
         draw.text((x + 4, y + 2), label, fill=(255, 255, 255))
-    sheet.save(path, format="PNG", optimize=True)
+    with safe_files.open_write(path) as f:
+        sheet.save(f, format="PNG", optimize=True)
     return Path(path)
 
 
@@ -241,7 +248,16 @@ def ffmpeg_binary() -> str:
     return shutil.which("ffmpeg") or "ffmpeg"
 
 
-def _run_ffmpeg(args: List[str]) -> None:
+def _run_ffmpeg(source: str | Path, target: str | Path, options: List[str], input_options: List[str] | None = None) -> Path:
+    try:
+        with safe_files.local_copy(source) as src, safe_files.output_file(target) as out:
+            _convert([*(input_options or []), "-format_whitelist", FFMPEG_FORMATS, "-i", str(src), *options, str(out)])
+    except OSError as e:
+        raise AnimationError(f"could not convert {Path(source).name}: {e.strerror or e}") from e
+    return Path(target)
+
+
+def _convert(args: List[str]) -> None:
     try:
         done = subprocess.run(
             [ffmpeg_binary(), "-hide_banner", "-loglevel", "error", "-y", *args],
@@ -261,14 +277,11 @@ def video_to_gif(source: str | Path, target: str | Path, *, fps: int = VIDEO_GIF
     """The first ``max_seconds`` of a video as a looping GIF with its own palette."""
     scale = f"scale='if(gt(iw,ih),min({max_side},iw),-2)':'if(gt(iw,ih),-2,min({max_side},ih))':flags=lanczos"
     graph = f"fps={fps},{scale},split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4"
-    _run_ffmpeg(["-t", str(max_seconds), "-i", str(source), "-filter_complex", graph, "-loop", "0", str(target)])
-    return Path(target)
+    return _run_ffmpeg(source, target, ["-filter_complex", graph, "-loop", "0"], ["-t", str(max_seconds)])
 
 
 def gif_to_mp4(source: str | Path, target: str | Path) -> Path:
     """An MP4 Telegram and every phone plays (even edges, yuv420p, fast start)."""
-    _run_ffmpeg([
-        "-i", str(source), "-movflags", "+faststart", "-pix_fmt", "yuv420p",
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-an", str(target),
+    return _run_ffmpeg(source, target, [
+        "-movflags", "+faststart", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-an",
     ])
-    return Path(target)

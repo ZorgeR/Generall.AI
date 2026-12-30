@@ -262,7 +262,7 @@ async def test_a_failure_after_the_agent_answered_counts_the_usage_once(monkeypa
     """The voice reply blows up after the agent returned: usage was already recorded, Retry is still offered."""
     use_agent(monkeypatch)
 
-    async def broken(text, voice_id):
+    async def broken(text, voice_id, *, user_id):
         raise RuntimeError("tts down")
 
     monkeypatch.setattr(agent_runner, "synthesize_speech", broken)

@@ -17,22 +17,30 @@ with the v3 wave)::
 Times are stored in UTC. ``calculate_next_trigger`` steps daily/weekly/monthly periods in the
 reminder's own zone (wall-clock time, so "every day at 9" stays at 9 across a DST change) and
 skips the days a ``weekdays`` list leaves out; hourly periods are absolute.
+
+The file sits in the sandbox's workspace, so it is read and written through ``safe_files``: a link
+or a FIFO in its place counts as no file. One that is there but is not a JSON list is never written
+over: ``update`` keeps a copy next to it first (``reminders.json.broken-<time>``).
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import safe_files
+
 logger = logging.getLogger(__name__)
 
 PERIOD_TYPES = ("hourly", "daily", "weekly", "monthly")
 WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+MAX_FILE_BYTES = 8 * 1024 * 1024  # one user's reminders.json; the scheduler reads it every 10 s
 
 
 def period_delta(period_type: str, interval: int) -> timedelta:
@@ -141,41 +149,67 @@ class RemindersStore:
     def __init__(self, base_dir: str | Path = "data") -> None:
         self.base_dir = Path(base_dir)
         self._locks: dict[str, asyncio.Lock] = {}
+        self._reported: set[str] = set()  # users whose unreadable file is in the log already
 
     def path(self, user_id: str) -> Path:
         return self.base_dir / str(user_id) / "reminders" / "reminders.json"
+
+    def exists(self, user_id: str) -> bool:
+        return safe_files.is_file(self.path(user_id), root=self.base_dir)
 
     def _lock(self, user_id: str) -> asyncio.Lock:
         return self._locks.setdefault(str(user_id), asyncio.Lock())
 
     def user_ids(self) -> Iterator[str]:
-        if not self.base_dir.exists():
-            return iter(())
-        return (p.name for p in self.base_dir.iterdir() if p.is_dir() and (p / "reminders" / "reminders.json").exists())
-
-    def _read(self, user_id: str) -> list[dict]:
-        path = self.path(user_id)
-        if not path.exists():
-            return []
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, list) else []
-        except Exception as e:  # noqa: BLE001
-            logger.error("Error reading reminders for %s: %s", user_id, e)
-            return []
+            with os.scandir(self.base_dir) as entries:  # trusted path: the data root, no workspace yet
+                names = [entry.name for entry in entries if entry.is_dir(follow_symlinks=False)]
+        except FileNotFoundError:
+            names = []
+        return (name for name in names if self.exists(name))
+
+    def _read(self, user_id: str) -> tuple[list[dict], Exception | None]:
+        """The stored reminders, and what is wrong with a file that is there but cannot be read (it
+        may still be recovered by hand). A link or a FIFO in its place is nothing of ours: empty."""
+        user_id = str(user_id)
+        reminders: list[dict] = []
+        problem = broken = None
+        try:
+            data = safe_files.read_json(self.path(user_id), MAX_FILE_BYTES, root=self.base_dir)
+            if not isinstance(data, list):
+                raise ValueError("not a JSON list")
+            reminders = [r for r in data if isinstance(r, dict)]
+        except FileNotFoundError:
+            pass
+        except safe_files.UnsafePath as e:
+            problem = e
+        except Exception as e:  # noqa: BLE001 - too large, not UTF-8, not JSON, nested too deeply ...
+            problem = broken = e
+        if problem is None:
+            self._reported.discard(user_id)
+        elif user_id not in self._reported:
+            self._reported.add(user_id)
+            logger.error("Error reading reminders for %s: %s", user_id, problem)
+        return reminders, broken
 
     def _write(self, user_id: str, reminders: list[dict]) -> None:
         path = self.path(user_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(reminders, f, indent=2, ensure_ascii=False)
-        tmp.replace(path)
+        safe_files.ensure_dir(path.parent, root=self.base_dir)
+        safe_files.write_json(path, reminders, root=self.base_dir)
+
+    def _keep_broken(self, user_id: str, broken: Exception) -> None:
+        """Copy the unreadable file aside before it is replaced. One that cannot be copied (too
+        large, an I/O error) stays, and the write is refused."""
+        if isinstance(broken, OSError):
+            raise broken
+        path = self.path(user_id)
+        kept = path.with_name(f"{path.name}.broken-{datetime.now(timezone.utc):%Y%m%d%H%M%S}")
+        safe_files.write_bytes(kept, safe_files.read_bytes(path, MAX_FILE_BYTES, root=self.base_dir), root=self.base_dir)
+        logger.warning("The unreadable reminders file of %s was kept as %s", user_id, kept.name)
 
     async def load(self, user_id: str) -> list[dict]:
         async with self._lock(user_id):
-            return self._read(user_id)
+            return self._read(user_id)[0]
 
     async def save(self, user_id: str, reminders: list[dict]) -> None:
         async with self._lock(user_id):
@@ -184,10 +218,12 @@ class RemindersStore:
     async def update(self, user_id: str, mutate: Callable[[list[dict]], Any]) -> Any:
         """Load, apply ``mutate(reminders)`` in place, persist if anything changed, return its result."""
         async with self._lock(user_id):
-            reminders = self._read(user_id)
+            reminders, broken = self._read(user_id)
             before = json.dumps(reminders, sort_keys=True, ensure_ascii=False)
             result = mutate(reminders)
             if json.dumps(reminders, sort_keys=True, ensure_ascii=False) != before:
+                if broken is not None:
+                    self._keep_broken(user_id, broken)
                 self._write(user_id, reminders)
             return result
 

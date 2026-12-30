@@ -354,3 +354,53 @@ async def test_cancel_current_when_nothing_runs():
     assert await qm.cancel_current("u1", job.id) is False  # already finished
     assert await qm.cancel_current("u1") is False
     await qm.shutdown()
+
+
+async def test_a_queued_message_is_asked_about_again_right_before_it_runs():
+    """It may have waited while the turns before it used up a budget; the bot's own jobs ask for themselves."""
+    ran, asked, dropped = [], [], []
+    allowed = True
+
+    async def may_start(job: Job) -> bool:
+        asked.append(job.label)
+        return allowed
+
+    qm = QueueManager(max_concurrent_turns=4, turn_timeout=5, may_start=may_start)
+
+    async def job(name: str, ctx: JobContext) -> None:
+        nonlocal allowed
+        ran.append(name)
+        await asyncio.sleep(0.02)
+        allowed = False  # the first turn used everything up
+
+    for name, from_user in (("first", True), ("second", True), ("task", False)):
+        await qm.submit(Job(user_id="u1", label=name, run=lambda ctx, name=name: job(name, ctx), from_user=from_user,
+                            on_drop=lambda name=name: dropped.append(name)))
+    await asyncio.sleep(0.2)
+    assert ran == ["first", "task"] and asked == ["first", "second"] and dropped == ["second"]
+    assert not qm.is_busy("u1")
+    await qm.shutdown()
+
+
+@pytest.mark.parametrize("slots", [1, 4], ids=["waiting for a slot", "being asked about"])
+async def test_a_job_cancelled_before_it_ran_is_dropped_like_any_other(slots):
+    """It has left the pending list already, but it never ran: whoever waits for it must hear."""
+    dropped, asking, gate = [], asyncio.Event(), asyncio.Event()
+
+    async def may_start(job: Job) -> bool:
+        asking.set()
+        await gate.wait()
+        return True
+
+    qm = QueueManager(max_concurrent_turns=slots, turn_timeout=5, may_start=may_start)
+    if slots == 1:
+        await qm.submit(Job(user_id="other", label="long", run=lambda ctx: gate.wait()))
+        await asyncio.sleep(0.02)
+    await qm.submit(Job(user_id="u1", label="tap", run=lambda ctx: asyncio.sleep(0), from_user=True, on_drop=lambda: dropped.append("tap")))
+    await asyncio.sleep(0.02)
+    assert asking.is_set() is (slots == 4) and dropped == []
+    await qm.cancel("u1")
+    await asyncio.sleep(0.02)
+    assert dropped == ["tap"] and not qm.is_busy("u1")
+    gate.set()
+    await qm.shutdown()

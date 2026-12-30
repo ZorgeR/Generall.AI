@@ -429,7 +429,8 @@ def chat(monkeypatch):
     monkeypatch.setattr(messages, "queue", queue)
     monkeypatch.setattr(wq, "auth", SimpleNamespace(is_authorized=lambda uid: uid != "666"))
     quota = {"allowed": True}
-    monkeypatch.setattr(limits, "check_user_limits", lambda uid: (quota["allowed"], 50, 50))
+    for name in ("admit", "get_quota"):
+        monkeypatch.setattr(limits, name, lambda uid, **kw: limits.Quota(0 if quota["allowed"] else 50, 50))
     stats = ModuleType("stats")
     stats.stats_tracker = _Stats()
     monkeypatch.setitem(sys.modules, "stats", stats)
@@ -497,7 +498,7 @@ async def test_a_cancelled_turn_lets_the_next_tap_start_a_new_one(env, chat):
     ("unauthorized", "not authorized"),
     ("inline", "not available here"),
     ("empty", "empty request"),
-    ("quota", "action limit reached"),
+    ("quota", "you've reached your action limit (50/50 for 30 days)"),
 ])
 async def test_requests_that_do_not_reach_the_agent_get_an_error_answer(env, chat, case, expected):
     add("Dash", 901)

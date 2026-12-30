@@ -52,6 +52,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import content_log
+
 logger = logging.getLogger(__name__)
 
 SESSIONS_MODULE = "secure_container.sessions"
@@ -535,7 +537,7 @@ class BrowserTools:
         except Exception as e:  # noqa: BLE001
             if is_capacity_error(e):
                 return str(e) or "Error: no browser can start right now; try again in a few minutes.", True
-            logger.warning("browser %s failed for %s: %s", name, self.user_id, e)
+            logger.warning("browser %s failed for %s: %s", name, self.user_id, content_log.error(e))
             return f"Error: the browser action failed: {e}", True
         if not isinstance(response, dict):
             return "Error: the browser gave no answer.", True
@@ -561,7 +563,7 @@ class BrowserTools:
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            logger.info("browser peek failed for %s: %s", self.user_id, e)
+            logger.info("browser peek failed for %s: %s", self.user_id, content_log.error(e))
             return None
         if not isinstance(peek, dict) or not peek.get("ok") or not peek.get("image_b64"):
             return None
@@ -588,7 +590,7 @@ class BrowserTools:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001 - the question still goes out without the picture
-                logger.warning("browser_confirm screenshot failed for %s: %s", self.user_id, e)
+                logger.warning("browser_confirm screenshot failed for %s: %s", self.user_id, content_log.error(e))
         try:
             # Cancellation (/cancel, Stop, the turn deadline) propagates: ask() marks the question.
             answer = await questions.ask(
@@ -598,7 +600,7 @@ class BrowserTools:
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            logger.warning("browser_confirm failed for %s: %s", self.user_id, e)
+            logger.warning("browser_confirm failed for %s: %s", self.user_id, content_log.error(e))
             return f"Error: could not ask the user: {e}"
         if answer is None:
             return (f"No answer within {CONFIRM_TIMEOUT // 60} minutes: do not perform the action. Tell the user in "
@@ -641,7 +643,7 @@ class BrowserTools:
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            logger.warning("browser_show_screenshot failed for %s: %s", self.user_id, e)
+            logger.warning("browser_show_screenshot failed for %s: %s", self.user_id, content_log.error(e))
             return f"Error: could not send the screenshot: {e}"
         return "Sent."
 
@@ -674,7 +676,7 @@ class BrowserTools:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001 - the live view is a convenience
-                logger.info("browser live view failed for %s: %s", self.user_id, e)
+                logger.info("browser live view failed for %s: %s", self.user_id, content_log.error(e))
 
     async def _update_live_view(self) -> None:
         peek = await self._peek()

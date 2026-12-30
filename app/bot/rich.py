@@ -23,6 +23,7 @@ rich messages off per chat in ``/settings`` (``rich_messages.enabled``).
 """
 from __future__ import annotations
 
+import asyncio
 import html as _html
 import logging
 import re
@@ -32,6 +33,9 @@ from pathlib import Path
 
 from aiogram.exceptions import TelegramAPIError, TelegramNotFound
 from aiogram.types import FSInputFile, InputMediaPhoto, InputMediaVideo, InputRichMessage, InputRichMessageMedia
+
+import content_log
+import safe_files
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +159,7 @@ def split_markdown(text: str) -> list[str]:
         if chunks:
             return chunks
     except Exception as e:  # noqa: BLE001 - optional dependency / parser failure
-        logger.debug("split_rich failed, using paragraph split: %s", e)
+        logger.debug("split_rich failed, using paragraph split: %s", content_log.error(e))
     return _split_by_bytes(text, RICH_BYTE_LIMIT)
 
 
@@ -252,8 +256,22 @@ MEDIA_FALLBACK_DIRS = ("images", "videos", "downloads", "documents")
 MAX_INLINE_MEDIA = 10
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_VIDEO_BYTES = 50 * 1024 * 1024
+UPLOAD_CHUNK = 256 * 1024
 
 _IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(\s*<?([^\s()<>]+)>?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)")
+
+
+class WorkspaceFile(FSInputFile):
+    """A file uploaded from the user's workspace. ``FSInputFile`` would open the path again when the
+    upload starts and follow whatever is there by then; this reads it through ``safe_files``."""
+
+    async def read(self, bot):
+        f = await asyncio.to_thread(safe_files.open_read, self.path)
+        try:
+            while chunk := await asyncio.to_thread(f.read, UPLOAD_CHUNK):
+                yield chunk
+        finally:
+            f.close()
 
 
 @dataclass
@@ -264,7 +282,7 @@ class MediaItem:
     alt: str = ""
 
     def input_media(self) -> InputMediaPhoto | InputMediaVideo:
-        media = self.source if isinstance(self.source, str) else FSInputFile(str(self.source))
+        media = self.source if isinstance(self.source, str) else WorkspaceFile(str(self.source))
         return InputMediaPhoto(media=media) if self.kind == "photo" else InputMediaVideo(media=media)
 
 
@@ -298,12 +316,13 @@ def _resolve_local(target: str, media_root: Path | None) -> tuple[str, Path] | N
     from agents.paths import resolve_under
 
     path = resolve_under(media_root, target, fallback_dirs=MEDIA_FALLBACK_DIRS)
-    if path is None or not path.is_file():
+    if path is None:
         return None
-    limit = MAX_PHOTO_BYTES if kind == "photo" else MAX_VIDEO_BYTES
-    if path.stat().st_size > limit:
+    try:
+        size = safe_files.stat(path, root=media_root).st_size
+    except OSError:
         return None
-    return kind, path
+    return (kind, path) if size <= (MAX_PHOTO_BYTES if kind == "photo" else MAX_VIDEO_BYTES) else None
 
 
 def extract_media(text: str, media_root: Path | None) -> MediaExtraction:

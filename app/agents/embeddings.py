@@ -7,7 +7,7 @@ writes), so it can always be rebuilt from them and is distrusted rather than mig
   models are not comparable, so a different model, the legacy layout (a bare list next to
   an L2 index), a dimension mismatch or files that disagree mark the index *stale*: searches
   answer ``[]`` and one background rebuild per user and process is scheduled. The rebuild
-  embeds every conversation in batches and replaces both files atomically (tmp + replace).
+  embeds every conversation in batches and replaces both files atomically (``safe_files``).
 * ``ConversationEmbeddings`` is constructed on the event loop once per turn, so the
   constructor does nothing. The files are read on the first call, and every call that
   touches the API or the disk (``add_conversation``, ``search_conversations``, ``reindex``)
@@ -38,7 +38,9 @@ import faiss
 import numpy as np
 from openai import OpenAI
 
+import content_log
 import models
+import safe_files
 from agents.paths import regular_files
 
 logger = logging.getLogger(__name__)
@@ -54,6 +56,8 @@ EMBED_TEXT_BYTES = 8000
 BATCH_BYTES = 250_000
 PART_CHARS = {"topic": 100, "question": 2500, "answer": 2500, "summary": 800}
 STORED_CHARS = 2000  # question / answer kept in metadata items
+MAX_FILE_BYTES = 256 * 1024 * 1024  # of either file: about 40,000 conversations
+INDEX_HEADER = 45  # bytes before the vectors of a serialized IndexFlatIP ("IxFI", dimension, count, metric)
 AUTO_REINDEX = True  # a stale index schedules its own rebuild (tests switch it off)
 
 _TIME_PREFIX = re.compile(r"^\s*Message received time in UTC\+0: [^\n]*\n*")
@@ -204,17 +208,17 @@ def _normalize(matrix: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(matrix / norms, dtype=np.float32)
 
 
-def _atomic_write_index(index: faiss.Index, path: Path) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    faiss.write_index(index, str(tmp))
-    os.replace(tmp, path)
-
-
-def _atomic_write_json(data: Any, path: Path) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+def _index_from_bytes(data: bytes) -> faiss.Index:
+    """The cosine index ``faiss.serialize_index`` made ``data`` from. Not read by FAISS itself: the
+    file lies in the sandbox's workspace, and FAISS reserves the memory a header asks for first."""
+    dimension = int.from_bytes(data[4:8], "little")
+    if data[:4] != b"IxFI" or not dimension:
+        raise ValueError("not a flat cosine index")
+    vectors = np.frombuffer(data, dtype="<f4", offset=INDEX_HEADER)
+    index = faiss.IndexFlatIP(dimension)
+    if vectors.size:
+        index.add(vectors.reshape(-1, dimension))  # ValueError when a vector is cut short
+    return index
 
 
 class ConversationEmbeddings:
@@ -275,7 +279,7 @@ class ConversationEmbeddings:
             if not _is_refused_input(e):
                 raise
             if len(texts) == 1:
-                logger.warning("Embeddings of user %s: skipping a conversation the API refuses: %s", self.user_id, e)
+                logger.warning("Embeddings of user %s: skipping a conversation the API refuses: %s", self.user_id, content_log.error(e))
                 return [None]
         vectors: list[np.ndarray | None] = []
         for text in texts:
@@ -299,12 +303,11 @@ class ConversationEmbeddings:
 
     def _read_files(self) -> tuple[faiss.Index, list[dict[str, Any]], bool]:
         """``(index, items, stale)``: no files is a fresh empty index, anything untrusted is stale."""
-        if not self.index_path.exists() and not self.metadata_path.exists():
+        if not safe_files.is_file(self.index_path) and not safe_files.is_file(self.metadata_path):
             return self._empty_index(), [], False
         try:
-            index = faiss.read_index(str(self.index_path))
-            with open(self.metadata_path, "r", encoding="utf-8") as f:
-                meta = json.load(f)
+            index = _index_from_bytes(safe_files.read_bytes(self.index_path, MAX_FILE_BYTES))
+            meta = safe_files.read_json(self.metadata_path, MAX_FILE_BYTES)
         except Exception as e:  # noqa: BLE001 - a missing or corrupt file: rebuild
             logger.warning("Embeddings of user %s cannot be read (%s); scheduling a rebuild", self.user_id, e)
             return self._empty_index(), [], True
@@ -321,8 +324,6 @@ class ConversationEmbeddings:
             return f"built with {meta.get('model')!r}, configured {self.model!r}"
         if int(meta.get("dimension") or 0) != self.dimension or index.d != self.dimension:
             return f"dimension {meta.get('dimension')}/{index.d}, configured {self.dimension}"
-        if index.metric_type != faiss.METRIC_INNER_PRODUCT:
-            return "not a cosine index"
         items = meta.get("items")
         if not isinstance(items, list) or index.ntotal != len(items):
             return "index and metadata disagree"
@@ -339,9 +340,9 @@ class ConversationEmbeddings:
 
     def _save_state(self) -> None:
         """Write both files atomically (the lock is held) and tell other instances."""
-        self.embeddings_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_index(self.index, self.index_path)
-        _atomic_write_json(self._metadata(), self.metadata_path)
+        safe_files.ensure_dir(self.embeddings_dir)
+        safe_files.write_bytes(self.index_path, faiss.serialize_index(self.index).tobytes())
+        safe_files.write_json(self.metadata_path, self._metadata(), indent=1)
         self._loaded_generation = _bump_generation(self.user_id)
 
     # -- the public contract (wrapped by name in tool_integrator.patch_embeddings) --
@@ -368,7 +369,7 @@ class ConversationEmbeddings:
                 self.items.append(item)
                 self._save_state()
         except Exception as e:  # noqa: BLE001 - memory is optional, the answer is already on its way
-            logger.warning("Could not index the conversation of user %s: %s", self.user_id, e)
+            logger.warning("Could not index the conversation of user %s: %s", self.user_id, content_log.error(e))
 
     def _queue_if_rebuilding(self, item: dict[str, Any], text: str) -> bool:
         with _registry_lock:
@@ -420,7 +421,7 @@ class ConversationEmbeddings:
                     break
             return results
         except Exception as e:  # noqa: BLE001
-            logger.warning("Semantic search failed for user %s: %s", self.user_id, e)
+            logger.warning("Semantic search failed for user %s: %s", self.user_id, content_log.error(e))
             return []
 
     def clear(self) -> None:
@@ -470,7 +471,7 @@ class ConversationEmbeddings:
             try:
                 data = json.loads(raw)
             except ValueError as e:
-                logger.warning("Skipping unreadable conversation %s: %s", file.name, e)
+                logger.warning("Skipping unreadable conversation %s of user %s: %s", file.name[:28], self.user_id, e)  # the name ends in the topic
                 continue
             if not isinstance(data, dict):
                 continue
@@ -515,7 +516,7 @@ class ConversationEmbeddings:
                         index.add(self._embed([p["text"] for p in fresh]))
                         items.extend(p["item"] for p in fresh)
                     except Exception as e:  # noqa: BLE001 - they are in conversations/ for the next rebuild
-                        logger.warning("Could not append %d queued conversations of user %s: %s", len(fresh), uid, e)
+                        logger.warning("Could not append %d queued conversations of user %s: %s", len(fresh), uid, content_log.error(e))
                         fresh = []
                 self.index, self.items, self.stale = index, items, False
                 self._save_state()
@@ -523,7 +524,7 @@ class ConversationEmbeddings:
             logger.info("Embeddings of user %s rebuilt: %d conversations", uid, len(items))
         except Exception as e:  # noqa: BLE001
             outcome["error"] = f"{type(e).__name__}: {e}"
-            logger.warning("Embeddings rebuild of user %s failed: %s", uid, outcome["error"])
+            logger.warning("Embeddings rebuild of user %s failed: %s", uid, content_log.error(e))
         finally:
             outcome["seconds"] = round(time.monotonic() - started, 2)
             with _registry_lock:

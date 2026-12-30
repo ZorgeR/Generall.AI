@@ -322,7 +322,7 @@ async def serve() -> None:
     try:
         settings = settings_from_env()
     except ValueError as e:
-        logger.error("OAuth callback endpoint disabled: %s; MCP sign-ins use the copy-paste fallback", e)
+        logger.error("OAuth callback endpoint disabled: %s; MCP sign-ins use the copy-paste fallback", str(e))
         return
     if settings is None:
         logger.info("PUBLIC_BASE_URL is not set: MCP sign-ins use the copy-paste fallback")
@@ -333,7 +333,7 @@ async def serve() -> None:
         raise
     except Exception as e:  # noqa: BLE001 - the bot runs on without the endpoint
         logger.error("Could not start the OAuth callback endpoint on %s: %s: %s; MCP sign-ins use the copy-paste fallback",
-                     settings.listen, type(e).__name__, e)
+                     settings.listen, type(e).__name__, str(e))
         return
     try:
         await asyncio.Event().wait()

@@ -56,6 +56,7 @@ from aiogram.types import (
     RichTextItalic,
 )
 
+import content_log
 from bot import rich
 from bot.settings import (
     DEFAULT_SETTINGS,
@@ -689,18 +690,18 @@ async def _show_page(
                 rich.mark_unavailable(str(e))
                 return False
             if not isinstance(e, TelegramBadRequest):
-                logger.warning("Settings page failed: %s", e)
+                logger.warning("Settings page failed: %s", content_log.error(e))
                 return False
             if sectioned:
-                logger.warning("Settings page with sections refused (%s); retrying flat", e)
+                logger.warning("Settings page with sections refused (%s); retrying flat", content_log.error(e))
                 continue
             if fresh and not rich.is_chat_error(e):
                 rich.mark_buttons_unavailable(str(e))
             else:
-                logger.warning("Settings page refused for this message: %s", e)
+                logger.warning("Settings page refused for this message: %s", content_log.error(e))
             return False
         except Exception as e:  # noqa: BLE001 - network hiccup or a bad payload: the keyboards still work
-            logger.warning("Settings page failed: %s", e)
+            logger.warning("Settings page failed: %s", content_log.error(e))
             return False
         if not sectioned and len(layouts) > 1:
             _page_state["flat"] = True
@@ -735,7 +736,7 @@ async def _answer(callback: CallbackQuery) -> None:
     try:
         await callback.answer()
     except Exception as e:  # noqa: BLE001
-        logger.debug("Could not answer the settings button: %s", e)
+        logger.debug("Could not answer the settings button: %s", content_log.error(e))
 
 
 @router.callback_query(F.data.startswith(PAGE_PREFIX))

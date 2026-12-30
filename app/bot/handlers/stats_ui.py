@@ -20,7 +20,7 @@ Callback data (checked most-specific first, as in the original):
     stats_user_<uid>          per-user stats
     stats_back_main           aggregated stats
 
-"🎁 Add Bonus" and "🎟 Limit Resets" (``grant_*``) are handled in ``grants_ui``.
+"🎁 Add Bonus", "🎟 Limit Resets" and "💵 Budget" (``grant_*``) are handled in ``grants_ui``.
 """
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+import content_log
 from bot import stats_chart, stats_report
 from bot.auth import auth
 from bot.limits import get_quota
@@ -83,14 +84,14 @@ async def send_chart(bot: Bot, message: Message, report: stats_report.StatsRepor
         pass
     try:
         png = await asyncio.to_thread(stats_chart.render_dashboard, report, names, title=title)
-    except Exception:  # noqa: BLE001
-        logger.exception("Rendering the stats dashboard failed")
+    except Exception as e:  # noqa: BLE001
+        logger.error("Rendering the stats dashboard failed: %s", content_log.error(e))
         return
     caption = f"📊 {title} · last {report.days} days · {report.generated_at:%Y-%m-%d %H:%M} UTC"
     try:
         await message.answer_photo(BufferedInputFile(png, filename="stats.png"), caption=caption)
     except TelegramAPIError as e:
-        logger.warning("Could not send the stats dashboard: %s", e)
+        logger.warning("Could not send the stats dashboard: %s", content_log.error(e))
 
 
 async def _main_view(bot: Bot) -> tuple[stats_report.StatsReport, dict[str, str], str, InlineKeyboardMarkup]:
@@ -262,12 +263,13 @@ async def show_user_stats(message: Message, bot: Bot, target_user_id: str) -> No
             ],
             [
                 InlineKeyboardButton(text="🎟 Limit Resets", callback_data=f"grant_resets_{target_user_id}"),
-                block_btn,
+                InlineKeyboardButton(text="💵 Budget", callback_data=f"grant_budget_{target_user_id}"),
             ],
             [
+                block_btn,
                 InlineKeyboardButton(text="📈 Chart", callback_data=f"stats_chart_{target_user_id}"),
-                InlineKeyboardButton(text="⬅️ Back to Users", callback_data="stats_users_page_1"),
             ],
+            [InlineKeyboardButton(text="⬅️ Back to Users", callback_data="stats_users_page_1")],
         ]
     )
     await edit_md(message, text, reply_markup)

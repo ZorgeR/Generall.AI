@@ -6,10 +6,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 import json
-from models import PERPLEXITY_MODEL, PERPLEXITY_MODELS, PERPLEXITY_REASONING_MODEL
+from models import PERPLEXITY_MODEL, PERPLEXITY_MODELS, PERPLEXITY_REASONING_MODEL, PERPLEXITY_USD_PER_CALL, TAVILY_USD_PER_CREDIT
 from agents.paths import regular_files
+from bot.spend import paid_request
 from agents.transcript import is_context_block, is_tool_result_message, message_text
 
+PERPLEXITY_TIMEOUT = (10, 300)  # seconds; without one a dead connection keeps its thread and its money for good
 MEMORY_SEARCH_MAX_RESULTS = 20
 MEMORY_SEARCH_SNIPPET = 120  # characters kept on each side of a match
 _ALTERNATIVES_RE = re.compile(r"\s+\|\s+")  # "lisbon | lisboa": any alternative matches
@@ -24,6 +26,12 @@ class SearchTools:
         self.perplexity_url = "https://api.perplexity.ai/chat/completions"
         self.base_path = Path("./data") / str(user_id) # Base path for memory files
         self.user_id = user_id  # Store user_id as instance variable
+        self.trace = None  # agents.trace.ToolTrace of the turn, set by ChainOfThoughtAgent
+
+    def _count(self, model: str, usage: dict, cost_usd: float) -> None:
+        """Add a paid search to the turn's usage."""
+        if self.trace is not None:
+            self.trace.add_usage(usage, model=model, cost_usd=cost_usd)
 
     @property
     def tools_schema(self) -> List[Dict[str, Any]]:
@@ -267,7 +275,8 @@ class SearchTools:
 
             # Make API call with validated parameters
             search_result = self.client.search(**params)
-            
+            self._count("tavily", {}, TAVILY_USD_PER_CREDIT * (2 if params["search_depth"] == "advanced" else 1))
+
             # Format the results
             formatted_results = []
 
@@ -481,15 +490,21 @@ class SearchTools:
             }
 
             # Make the API request
-            response = requests.post(
-                self.perplexity_url,
-                json=payload,
-                headers=headers
-            )
+            with paid_request():
+                response = requests.post(
+                    self.perplexity_url,
+                    json=payload,
+                    headers=headers,
+                    timeout=PERPLEXITY_TIMEOUT,
+                )
 
-            # Check if request was successful
-            response.raise_for_status()
-            result = response.json()
+                # Check if request was successful
+                response.raise_for_status()
+                result = response.json()
+                usage = result.get("usage") or {}
+                cost = usage.get("cost")
+                cost = cost.get("total_cost") if isinstance(cost, dict) else None
+                self._count(model, usage, float(cost) if isinstance(cost, (int, float)) else PERPLEXITY_USD_PER_CALL)
 
             # Format the results
             formatted_results = []

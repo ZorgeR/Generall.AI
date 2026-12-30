@@ -191,7 +191,7 @@ def _finder() -> Any:
     try:
         return TimezoneFinder()
     except Exception as e:  # noqa: BLE001 - a broken install must not break the handler
-        logger.warning("timezonefinder is installed but could not start: %s", e)
+        logger.warning("timezonefinder is installed but could not start: %s", str(e))
         return None
 
 
@@ -205,6 +205,6 @@ def zone_from_location(latitude: float, longitude: float) -> str | None:
     try:
         name = finder.timezone_at(lat=float(latitude), lng=float(longitude))
     except Exception as e:  # noqa: BLE001
-        logger.warning("timezonefinder failed for %s,%s: %s", latitude, longitude, e)
+        logger.warning("timezonefinder failed: %s", type(e).__name__)  # never the coordinates
         return None
     return valid_zone(name) if name else None

@@ -23,10 +23,15 @@ subagent's status updates) can tell that the turn no longer waits for it (``in_b
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Protocol
+
+import content_log
+
+logger = logging.getLogger(__name__)
 
 WAIT_DEFAULT_SECONDS = 120
 WAIT_MIN_SECONDS = 5
@@ -222,7 +227,7 @@ If you give your final answer while a background task still runs, tell the user 
         try:
             return [t for t in (self.background.list() or []) if isinstance(t, dict)]
         except Exception as e:  # noqa: BLE001 - the host is the bot's; a failure is not the turn's
-            print(f"WARNING: could not list background tasks: {e}")
+            logger.warning("Could not list background tasks: %s", content_log.error(e))
             return []
 
     def _inbox_pending(self) -> bool:
@@ -238,7 +243,7 @@ If you give your final answer while a background task still runs, tell the user 
         try:
             return [str(t) for t in (unread() or [])]
         except Exception as e:  # noqa: BLE001 - the host is the bot's
-            print(f"WARNING: could not list unread background results: {e}")
+            logger.warning("Could not list unread background results: %s", content_log.error(e))
             return []
 
     def _read(self, task_id: str) -> list[dict] | None:
@@ -248,7 +253,7 @@ If you give your final answer while a background task still runs, tell the user 
         try:
             blocks = read(task_id)
         except Exception as e:  # noqa: BLE001
-            print(f"WARNING: could not read background task {task_id}: {e}")
+            logger.warning("Could not read background task %s: %s", task_id, content_log.error(e))
             return None
         return [b for b in blocks if isinstance(b, dict)] if blocks is not None else None
 

@@ -55,8 +55,12 @@ injection at tool boundaries and the background watcher in the agent loop; `test
 `test_transcript_live_turn.py`: tool-result messages with injected blocks, system notices), Telegram widgets (`test_widgets.py`: the size and profile checks, the registry outside the
 workspace, send / update / list, widget queries becoming agent turns, the dispatcher middleware), bonus actions and limit
 resets (`test_limit_grants.py`: the quota on a real SQLite file, the paced sender with 429s / blocked users / restarts, the
-admin's form, the user's side), and how these features meet
-(`tests/test_cross_features.py`).
+admin's form, the user's side), spending limits (`test_spend.py`: budgets, holds, prices; `test_budget_stop.py`: the
+agent core; `test_budget_ui.py`: /usage, /stats, requests to the admin, alerts; `test_paused_tasks.py`), links in
+workspaces (`test_safe_files.py`, `test_data_guard.py`, `test_workspace_*.py`, `test_media_ffmpeg.py`,
+`test_agent_memory_files.py`; `test_workspace_guard.py` reads the source and fails on a plain file call), downloads
+(`test_safe_fetch.py`), what logs and deploys may say (`test_content_log.py`, `test_private_logs.py`,
+`test_deploy_output.py`: the real shell functions), and how these features meet (`tests/test_cross_features.py`).
 `tests/conftest.py` sets `MESSAGE_WINDOW_SECONDS=0` for the whole run (handlers queue or inject at once); the
 window's tests turn it on with `monkeypatch.setattr(messages, "MESSAGE_WINDOW", …)`.
 There is no CI, linter, formatter or type checking. Validate changes with the tests and
@@ -78,7 +82,9 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             Job.seq = process-wide arrival number (next_seq): a submitted job goes before every pending
                             job with a larger one; submit_nowait = submit without a suspension point (cleanup code);
                             Job.thread_id + from_user → has_pending_user_jobs(user_id, thread_id); Job.on_drop is called
-                            when cancel() drops the job unrun (a requeued inbox message cancels its preparation)
+                            whenever the job never ran: dropped from the queue, refused by may_start, or cancelled while it
+                            waited to start (a requeued inbox message cancels its preparation);
+                            may_start(job) is asked right before a from_user job runs (app._may_start: is the money used up by now?)
     inbox.py                live turns: TurnInbox (one per running turn) holds what the user sends meanwhile and finished
                             background tasks as InboxItems sorted by seq (a user item's future gives a Prepared, still
                             preparing or ready); drain() at the agent's tool boundaries (waits DRAIN_WAIT 3 s for an
@@ -103,10 +109,11 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
     sender.py               ChatSender: the one object handlers AND tools use to send text/media/reactions;
                             send_markdown renders LLM answers as rich messages with tiered fallback
     rich.py                 rich-message helpers: split/convert (telegramify-markdown), inline media extraction,
-                            sticky "unsupported" flag, sticky "buttons inside rich messages" flag, is_chat_error
+                            sticky "unsupported" flag, sticky "buttons inside rich messages" flag, is_chat_error;
+                            WorkspaceFile (the InputFile of every workspace file sent: read through safe_files)
     agent_runner.py         run_turn(prompt: str | content blocks): builds ChainOfThoughtAgent, status updates (Stop
                             button, "recovering" lines from the agent's retries), streaming, voice reply, answer, turn
-                            record + buttons, partial answer on Stop, token accounting (record_usage; record_late_usage:
+                            record + buttons, partial answer on Stop, token accounting (record_usage: also
                             what background calls add to the trace later, one row per addition), quiet_marker
                             (scheduled tasks: an answer that is only the marker sends nothing; with quiet_notice the status
                             becomes that line instead, "📭 Nothing new to report." on a Retry; messages it read are
@@ -114,7 +121,9 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             error TurnRecord (ERROR_* texts) and cancels the calls it moved to the background;
                             opens the turn's inbox and binds the user's background host (inbox= / background=, when
                             takes_live_turn(ChainOfThoughtAgent)), closes the inbox the moment the agent returned, failed
-                            or was stopped; the record keeps what the agent read mid-turn (with_drained)
+                            or was stopped; the record keeps what the agent read mid-turn (with_drained); gives the agent
+                            its TurnSpend (spend=) and records the usage once however the turn ends (record_spending);
+                            unattended=True for turns nobody waits for (see "Spending limits")
     turn_actions.py         buttons of a finished turn: <follow_ups> parsing, TurnRecord store (data/<uid>/turns/; prompt
                             text view + prompt_blocks media refs for Retry; error = a failed turn, Retry only; quiet_marker = a scheduled task's
                             marker, Retry runs with it again), turn_*
@@ -124,13 +133,13 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             puts it in front of its prompt
     profile.py              ProfileStore (`profile_store` singleton): data/<uid>/profile.md, sections About/Preferences/
                             Notes (+ any "## Title" the agent creates), "- " entries, dated Notes, 8 KB cap (oldest Notes
-                            rotate out), atomic writes, per-user threading.Lock, fingerprint(text) = 12 hex; sync, callers
+                            rotate out), written through safe_files, per-user threading.Lock, fingerprint(text) = 12 hex; sync, callers
                             use to_thread
     topics.py               TopicStore (`topic_store` singleton): data/<uid>/topics.json, the names of the user's forum
                             topics (threads) by thread id, as seen in Telegram's service messages: set (created/renamed,
                             a rename wins) / learn (the creation message a topic message points at, only fills a gap) /
                             get; names cleaned to one line ≤ MAX_NAME_CHARS 128 on write AND read, MAX_TOPICS 500,
-                            read_regular_text (no link, ≤ 256 KB), mkstemp + os.replace; sync, callers use to_thread
+                            read_regular_text (no link, ≤ 256 KB), written through safe_files; sync, callers use to_thread
     mcp_store.py            MCP server records + cached tool lists: per-user data/_mcp/<uid>.json (bot-only, outside the
                             workspace; _migrate moves an old data/<uid>/mcp.json there on the user's first load), the admin
                             file (MCP_SERVERS_FILE) + its .cache.json; sync I/O, per-user lock, atomic writes (mkstemp, 0600,
@@ -161,13 +170,27 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             text + Retry row through the same _final_edit fallbacks) with legacy-Markdown fallback
     media.py                Whisper transcription, picture preparation for the agent (full-res JPEG + downscaled
                             vision copy, image_for_vision), PDF limits (pdf_page_count / pdf_fits_as_block),
-                            extract_document_text, the Claude/GPT describe_* fallbacks, video frames, TTS, ffmpeg setup
+                            extract_document_text, the Claude/GPT describe_* fallbacks, video frames, TTS, ffmpeg setup;
+                            ffmpeg / ffprobe are called directly with ONLY_MEDIA (protocol and container allow-list) before
+                            -i (pydub cannot pass it, so it only splits MP3s made here); paid calls take user_id= and
+                            leave a usage row (bot.spend.record)
     streaming.py            throttled draft streaming (rich drafts + <tg-thinking> block, plain draft fallback);
                             draft_id = Job.id with Telegram's Stop (can_stop), follow-ups block hidden, partial_text()
     auth.py                 AuthStore (`auth` singleton): allow/block lists + invite codes in data/userlist.json
-    limits.py               get_quota(user_id) → Quota (used, limit, bonus_left, tickets, allowed, can_reset), check_user_limits()
-                            (allowed, used, limit), limit_reached_text (rolling 30-day action quota via stats.db)
-    broadcast.py            the one sender of bulk notifications (limit resets) and deliver() for a single one (bonus): one
+    spend.py                spending limits in USD: status(user_id, unattended=) → Spend (user / day budget, blocked_by), TurnSpend
+                            (one running turn: exhausted() before each further model call, hold() → Hold before an expensive tool,
+                            close() right before its usage is stored), exhausted() / hold() for a user without a turn,
+                            paid_request() (around a provider's call in its worker thread), pending(), record() (a paid
+                            call outside the agent loop), due_alert(); see "Spending limits"
+    limits.py               get_quota(user_id, unattended=) → Quota (used, limit, bonus_left, tickets, spent_usd, budget_usd,
+                            blocked_by "budget" | "actions" | "total" | None in that order, frees_at, allowed, can_reset), admit()
+                            (the same for a turn about to start: every way into the agent asks it), out_of_money() (async:
+                            only the dollars, for what was let in before), limit_reason, limit_reached_text
+                            (≤ 200 characters: also a callback alert), usage_line (the status line: actions only, cheap)
+    notices.py              what a limit makes the bot say: limit_message + buttons (🎟 Use a limit reset, 🙋 Ask for more),
+                            tasks_paused (once until the announced time) / tasks_resumed, task_switched_off, result_waits, watch_day_budget
+                            (the admin's 80% / 100% alerts, day_keyboard)
+    broadcast.py            the one sender of bulk notifications (limit resets) and deliver() for a single one (bonus, notices): one
                             message at a time, PER_SECOND 20 (Telegram: ~30 bulk messages/s per bot), a 429 pauses the whole
                             run for retry_after, 403 = blocked, network errors retried (RETRY_DELAYS); outbox =
                             reset_tickets.notice in stats.db; kick(bot) after a campaign is stored and at startup; show_report
@@ -186,7 +209,8 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             update / count_tap; bot-only, O_NOFOLLOW reads, mkstemp + os.replace, per-user lock; sync)
     jobs.py                 reminders scheduler loop (10 s): sends user reminders with snooze buttons, runs agent
                             reminders as scheduled tasks (task_prompt framing + QUIET_MARKER through run_turn, no
-                            announcement; last_result / quiet_runs on the record)
+                            announcement; last_result / quiet_runs on the record); over a limit _hold_back skips a
+                            repeating task's run and switches a one-time task off
     clients.py              lazily built OpenAI/Whisper/Anthropic clients + model name constants
     stats_report.py         /stats data: collect() → StatsReport (stats_tracker queries; blocking, run in to_thread)
                             and the legacy-Markdown text views (Unicode bars, daily sparkline, deltas vs previous 30 days,
@@ -220,8 +244,9 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             left, limit resets and until when,
                             requests/answers/tool calls/media described, tokens + cached share + est. cost + 7-day cost
                             sparkline, active reminders, workspace files and MB); "🔄 Refresh" (usage_refresh) edits it
-                            in place; "🎟 Use a limit reset" asks, then spends one; SQLite, the directory walk and get_quota run in to_thread; `stats` is
-                            imported lazily
+                            in place; "🎟 Use a limit reset" asks, then spends one; "🙋 Ask for more" (usage_ask) sends the admin
+                            one request a day; the budget line; SQLite, the directory walk and get_quota run in to_thread;
+                            `stats` is imported lazily
       profile_ui.py         /profile: the profile as legacy Markdown, paged under Telegram's 4096-char limit (render_pages),
                             🔄 Refresh / 🗑 Forget everything (confirm step); profile_ callbacks
       mcp_ui.py             /mcp [add|remove|refresh|help] + mcp_ buttons (mcp_signin_ / mcp_signout_ for OAuth servers;
@@ -248,8 +273,10 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             display names cached 1 h (successful lookups only)
       grants_ui.py          admin: "🎁 Add Bonus" (one tap, user told at once) and the limit-reset form (one user or everyone:
                             count → expiry preset or typed date → the admin's message, sent with its entities → preview →
-                            confirm); grant_ buttons carry a per-page token, so double taps and older pages do nothing; the
-                            open form (_form, in memory) takes the admin's next text (form_text, INPUT_TIMEOUT 10 min)
+                            confirm); their grant_ buttons carry a per-page token, so double taps and older pages do nothing;
+                            the open form (_form, in memory) takes the admin's next text (form_text, INPUT_TIMEOUT 10 min);
+                            "💵 Budget" of a user, send_request / answer_request (a user's "Ask for more", answered with one
+                            tap, once per message, also after a restart), set_day_budget (the buttons of a day alert)
       widget_queries.py     taps inside a widget that ask the bot (`widget_query`, unknown to aiogram): WidgetQueryMiddleware
                             (outer, on dp.update) → handle_query: answered at once (ACK {"ok":true} or {"ok":false,"error"}),
                             only for a widget of the registry with allow_queries; joins the running turn of the widget's
@@ -322,13 +349,12 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
     embeddings.py           ConversationEmbeddings: OpenAI text-embedding-3-small + FAISS IndexFlatIP (cosine) per user;
                             model-tagged metadata, stale detection, one background rebuild per user per process
     system_tools.py         SystemTools: apt/pip/service/network tools — NOT wired into the agent
-    paths.py                resolve_under(): safe resolution of model-supplied paths inside data/<uid>;
-                            regular_files(folder, pattern): host reads of a workspace folder that never follow
-                            a link (O_NOFOLLOW folder and files, regular UTF-8 files only; memory_search, embeddings); ensure_real_dir(path, mode):
-                            a workspace subfolder the bot prepares (downloads/, documents/) made a real directory
-                            (a link or file there is unlinked) and chmod-ed through an O_NOFOLLOW descriptor
+    paths.py                resolve_under(): safe resolution of model-supplied paths inside data/<uid> (WHICH file; opening it is
+                            safe_files' job); regular_files(folder, pattern) (path + text of each regular UTF-8 file ≤ 64 MB) and
+                            ensure_real_dir(path, mode): thin wrappers over safe_files
     trace.py                ToolTrace/ToolCall/TurnBudget: per-turn tool calls, token usage, shared tool budget;
-                            on_late_usage (set after the turn's usage was recorded: later additions go there too)
+                            settle(on_late_usage) (one step under the lock: a copy of the usage so far to store, later
+                            additions go to the callback), on_cost (called before each cost is counted: bot.spend)
     transcript.py           TranscriptStore + size control: one real API transcript per chat/topic (transcript mode);
                             prune clears old tool results (old <task_notification> blocks of transcripts made before the
                             system notices too, to their opening tag) AND
@@ -344,7 +370,8 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
     subagent.py             SubagentTools: run_subagent tool (fresh AgentAnthropic, shared budget, nested trace; the
                             child inherits the registered providers except toolsets and inherit_to_subagents = False ones,
                             never a NEVER_BACKGROUND tool (ask_user_choice, send_user_telegram_message, …), and gets no
-                            inbox or background host; its status updates stop once the call is in the background)
+                            inbox or background host; it spends from the same TurnSpend; its status updates stop once the
+                            call is in the background)
     __init__.py             imports SystemTools; the package object is what the patcher needs
   secure_container/
     main.py                 initialize_secure_containers() / cleanup_containers()
@@ -371,9 +398,30 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
     Dockerfile, entrypoint.sh, requirements.txt   the sandbox image (python:3.12-slim + tools, Playwright Chromium at
                             /opt/pw-browsers, non-root user "runner", passwordless sudo for apt only)
   stats.py                  StatsTracker singleton: SQLite data/stats.db, per-user action limits, bonuses and limit resets
-                            (get_quota, add_bonus, use_reset, create_reset_campaign, the notice outbox), the /usage helpers
+                            (get_quota, add_bonus, use_reset, create_reset_campaign, the notice outbox), budgets (get_spend,
+                            get_spend_today, user / day budgets, spend_frees_at, actions_free_at), claim_notice /
+                            shorten_notice / clear_notice (say or do a thing once, across restarts), the /usage helpers
                             get_user_usage_summary(user_id, days=30, daily_days=7) and get_user_workspace_size(user_id)
-                            (os.walk of data/<uid>, symlinks by their own size, never followed)
+                            (safe_files.usage: symlinks to files by their own size, never followed)
+  safe_files.py             THE way the bot opens anything under data/<uid> (stdlib only, sync): open_read, read_bytes / read_text /
+                            read_json (limit=), open_write / write_bytes / write_text / write_json (unique temp file + rename),
+                            ensure_dir, files, list_folder, usage, stat, is_file, unlink, copy_in / copy_out, local_copy / output_file (a
+                            private copy outside the workspace for a library that needs a path: ffmpeg). Every component below the
+                            data root is walked with O_NOFOLLOW descriptors, only regular files are opened (a link or FIFO is
+                            UnsafePath, an OSError; reads never block); root= names another trusted root. A sparse file claims
+                            any size for free, so nothing is read whole or copied without a limit: MAX_READ 100 MB, MAX_COPY 2 GB
+                            unless the caller names one (EFBIG)
+  data_guard.py             protect(): remounts data/ with nosymfollow,nodev,nosuid at startup, a second layer under safe_files; its log
+                            lines start with "Links in workspaces: "
+  safe_fetch.py             fetch(url, out, max_bytes=) / fetch_text(url): downloads of URLs the model or a user gave: public addresses
+                            only (not this machine's own public one either), connecting to the address that was checked, every
+                            redirect (≤ 5) checked again and its body never read, a size limit, and ONE deadline from the first
+                            connection on (a timer shuts the socket down: a server that drips bytes never hits a read timeout, and a
+                            worker thread cannot be stopped; a body compressed more than once is refused, since unpacking it can
+                            take hours without reading or giving a byte)
+  content_log.py            what logs may say about chats: show(value) → "<1,234 chars>", error(e) → class name + HTTP status; the full
+                            text only with LOG_CONTENT=true; setup() also quiets the libraries that quote addresses or documents
+                            in finished text (_LIBRARIES: httpx, mcp, urllib3, pypdf; openpyxl's warnings)
   image_utils.py            JPEG/HEIC/PNG/WebP/GIF/BMP helpers (IMAGE_EXTENSIONS, flatten_to_rgb; pillow-heif registered
                             on import)
   voice/                    VoiceManager: ElevenLabs voice ids (voices.json) + per-user choice (config.json)
@@ -499,12 +547,23 @@ Deployment facts that are easy to get wrong:
   ref, swap `.env` keeping `.env.bak`, compose build/up, wait for "is running": `HEALTH_TIMEOUT` 90 s, or `SANDBOX_BUILD_TIMEOUT` 1200 s when the
   deploy changes the sandbox build files, which the bot rebuilds before it starts). The server's `.env` is
   therefore generated: change the PROD environment, not the file. Tests: `tests/test_render_env.py`.
+- **The output of a deploy is public** (the repository is), the bot's log is not. Nothing in the workflow or
+  `remote_deploy.sh` may print that log: `bot_report` prints the state of the container and only the lines
+  `safe_log_lines` knows (startup messages by logger and beginning; of a crash that goes through `main_bot.py` the
+  files, lines and the class of the error, not its message), then how many others there are and the command that
+  shows them on the server. A new startup message that should be visible in a deploy is added there.
+  `DIAGNOSTICS=1` runs only the report (the workflow's step after a failure). The deploy scripts come from the
+  branch the workflow runs from, the deployed code from the chosen ref. Tests: `tests/test_deploy_output.py`.
 
 ## Startup order and the monkey-patching (read this first)
 
 `main_bot.py` executes, in order:
 
-1. `load_dotenv()`, `logging.basicConfig`, `Config.validate()`.
+1. `load_dotenv()`, `content_log.setup()` (the log format; an exception that reaches the log is written without
+   its text), `Config.validate()`, `content_log.warn_if_enabled()`, `data_guard.protect()` (before anything reads
+   `data/`: the bot's own mount of it stops following links; one "Links in workspaces: " line says whether it
+   worked, and names links of the admin directly in `data/` or `data/tls/`, which no longer open. The sandboxes
+   have their own mounts and keep working links).
 2. `initialize_secure_containers()` (`secure_container/main.py`): connects to Docker, builds
    `secure-container:<content hash>` from `app/secure_container/Dockerfile` when that tag is missing
    (`ContainerManager.image_build_fingerprint`; `:latest` is re-pointed and older content tags removed,
@@ -708,7 +767,8 @@ execution between host and sandbox.
   "[Scheduled task] This is a task you scheduled earlier (id <id>; it is <local time>). Task: <text>. Do it
   now. If there is nothing new or worth telling the user, reply with exactly <no_update/> and nothing else."
   An answer that is exactly the marker sends nothing and deletes the status (`TurnResult.quiet`); the record
-  gets `agent_response` (the marker when quiet), `last_result` quiet|answered and a `quiet_runs` counter.
+  gets `agent_response` (the marker when quiet), `last_result` quiet|answered|paused and a `quiet_runs` counter.
+  Over a limit there is no turn (`_hold_back`, see "Spending limits").
   `run_turn` returning None (error) marks a one-shot task `failed`; a periodic one is rescheduled anyway.
   While queued/running the record has `status: "processing"`; a stale `processing` older than twice the
   turn timeout is reset to `pending` on the next scan. A task moved with ⏰ +1h / 📅 +1d while it runs keeps the
@@ -717,6 +777,60 @@ execution between host and sandbox.
   buttons (`reminder_snooze_<id>_<10|60|tomorrow>`) and rescheduled/completed only once delivered.
 - Forum topics: the queue key is the chat id, so all topics of one chat share one queue; joining a running turn
   is per topic (`TurnInbox.accepts(thread_id)`), and so is the delivery of a task notification.
+
+## Spending limits
+
+Two kinds of limits hold a user back, both over a rolling 30 days: **actions** (every `stats_events` row, see "Telegram
+layer conventions") and **dollars** (`bot/spend.py`: the estimates of `usage_events`). A third one holds everybody: the
+budget of one UTC day. `limits.admit(user_id, unattended=)` decides for a turn about to start: the middleware of the
+`chat` router, widget requests, scheduled tasks and notification turns ask it. **Any new way to start an agent turn must
+ask it too**, and any new paid call must leave its cost in the trace or a usage row (see "Prompt caching" below for how).
+A message can wait in the queue while earlier turns spend, so `QueueManager.may_start` (`app._may_start`, jobs with
+`from_user` only) asks `limits.out_of_money` again right before it runs (the dollars only: the message itself is already
+one of the user's actions, so its answer names the money only); a refused job is dropped (`on_drop`) and the user told once per minute and topic. What starts
+no turn but costs money asks the same: 🔊 Listen, and each further part of a long document (`media.process_large_text`,
+`spend.exhausted`), which then ends with the parts read so far.
+
+- Amounts: `USER_BUDGET_USD` (25; the admin sets another one per user in `/stats` → user → 💵 Budget, table
+  `user_budgets`), `DAILY_BUDGET_USD` (50, everyone together; raised for one day by the buttons of an alert, table
+  `day_budgets`), `MAX_AGENT_TASKS` (10 scheduled agent tasks per user, switched-off ones included, checked under the
+  reminders lock in `schedule_reminder`). 0 = no limit. A bonus or a limit reset changes the actions only.
+- The admin: their own messages are never held back, but all their spending counts towards the day. Turns nobody waits
+  for (`unattended=True`: scheduled tasks, "background task finished" turns) stop with the day's budget for the admin too,
+  until the agent has read a message of theirs in it (`TurnSpend.unattended` is asked each time).
+- A running turn: `run_turn` opens a `TurnSpend` over the turn's trace. What running turns have spent and what is held
+  for calls under way lives in memory (`spend.pending`) and counts on top of the stored rows. The loop asks
+  `exhausted()` before every model call after the first and before critique / judge; once it says why, the turn ends
+  through the forced final call with `BUDGET_NOTICE` (`budget_reached`: no ▶️ Continue; `limit_reached` stays the tool
+  budget's flag). A subagent shares the parent's `TurnSpend` and is not started when nothing is left. So a turn can
+  overshoot by the calls of one round.
+- An expensive tool (`models.estimate_tool_cost` > 0: video, images, layers, story, GIF, deep research, speech, a
+  subagent) sets its expected cost aside first (`hold`, released when the call has really ended, in the background too);
+  when that much is not left the tool result is an error and nothing is started. A new expensive tool needs an entry there.
+- Every dollar counts once. `with hold:` puts the hold into a context variable (it follows `to_thread` and tasks), and each
+  cost counted inside is taken off it first (`trace.on_cost`, `spend.record`). Stop cannot end a provider's call in a worker
+  thread: `with spend.paid_request():` inside that thread, around the call AND the counting of its cost, keeps the hold until
+  then. So the cost is counted in that thread too, never after an `await` (a stopped turn does not get there), and every
+  provider's client has a timeout (a dead connection would keep the hold until a restart). A turn leaves the memory before its rows are written, so whoever adds the two reads the database first, `pending()`
+  second.
+- Usage is stored exactly once, however the turn ends (`record_spending`: success, failure, Stop, /cancel, deadline,
+  shutdown: `TurnSpend.close`, then `record_usage`). A model call cut off while it streams counts with what it had read and an
+  estimate of what it had written (`agents.main.stopped_usage`: the API reports the output only at the end). A turn's
+  tool calls are on one of its rows only (`record_usage`), so a sum over rows is right.
+- Over a limit: a message gets `notices.limit_message` (what is used up, when it frees up in the user's zone, buttons); a
+  button press an alert (≤ 200 characters or Telegram refuses it); a widget `{"ok":false,"error":…}`. A repeating task skips
+  the run and steps on (`last_result: "paused"`), said ONCE per pause (`notices` key `paused:<uid>`: `claim_notice(until=)`
+  holds until the announced time, a day at least, so a pause that outlasts it is said again; `shorten_notice` to one day
+  when a task runs again: at the limit a run gets through every few hours, and each would announce a new pause); a one-time task is switched off, not run late, and the user is told (enabling it in `/reminders` runs it). A
+  finished background task says so in one plain message, its result stays unread, and the next turn of that topic gets the
+  notice (`BackgroundTask.held`, `announce_held`).
+- "🙋 Ask for more" (`usage_ask`; only when the user's own limit is used up and there is an admin): one request per user
+  in 24 h (`ask:<uid>`) with buttons that give what is missing; each message can be answered once (`answered:<chat>:<message>:<actions|budget>`).
+  A button never lowers a budget (the presets of the budget page can).
+- The admin hears at 80% and 100% of the day's budget (`spend.ALERT_LEVELS`, `watch_day_budget` after every recorded turn
+  and when the budget holds someone back or was raised; key `daily<level>:<day>:<budget>`, so a raised budget counts anew).
+- `status` / `get_quota` read SQLite (indexed, about a millisecond) and fail open inside a turn: a busy database never
+  stops an answer. All amounts are estimates from `models.py`, not the providers' bills.
 
 ## Request flow (text message)
 
@@ -846,9 +960,11 @@ worker → _run_text → prompt = message_context.with_reference(text, message, 
        box.consumed_user_items if quiet) (inbox.finish: leftovers become the next turn, see "Queues"), drafts closed,
        ctx.stoppable = False, Stop removed from later status edits
     stats_tracker.track_message_sent
-    record_usage(): one usage_events row per model of the turn (tokens, cache, tool calls, cost estimate); then
-       record_late_usage() sets trace.on_late_usage: whatever a call moved to the background adds to this trace later
-       (Veo, a subagent's model calls, a slow image) is stored as it arrives, one row per addition, exactly that usage
+    record_usage(): one usage_events row per model of the turn (tokens, cache, tool calls, cost estimate); whatever a
+       call moved to the background adds to this trace later (Veo, a subagent's model calls, a slow image) is stored as
+       it arrives, one row per addition, exactly that usage (trace.settle switches over in one step)
+       (through record_spending: once per turn, on every way out of it, right after the TurnSpend is closed; then
+       notices.watch_day_budget looks whether the admin must hear about the day's budget)
     turn_actions.parse_follow_ups(response) → (display, suggestions): the LAST <follow_ups> block is cut from
        the visible answer (always) and becomes ≤4 suggestions (none when follow_ups is off)
     quiet_marker given (scheduled tasks: bot/jobs.run_agent_reminder passes QUIET_MARKER "<no_update/>" with the
@@ -875,8 +991,8 @@ worker → _run_text → prompt = message_context.with_reference(text, message, 
        rows (one per row). The reasoning file is sent only by its button; if save_turn failed it is sent
        right away (send_reasoning_file) and the turn gets no buttons
     returns TurnResult(response=display, messages, turn_id)
-    errors → close_inbox() (leftovers requeued); logger.exception("Turn failed … (trace <uuid>)"); record_usage +
-       record_late_usage unless the agent had already returned (counted then); a status that already became the
+    errors → close_inbox() (leftovers requeued); logger.exception("Turn failed … (trace <uuid>)"); record_spending
+       (nothing when the agent had already returned: counted then); a status that already became the
        answer/summary is left alone; else host.cancel_turn (the background calls this turn adopted end silently:
        Retry starts them again) and save_turn(TurnRecord(prompt, prompt_blocks (both with_drained), response="",
        error=friendly_error(e, trace_id))) (no reasoning file) and
@@ -887,8 +1003,8 @@ worker → _run_text → prompt = message_context.with_reference(text, message, 
        long / max_tokens / exceed → ERROR_TOO_LARGE, aiogram TelegramAPIError → "Telegram refused the message: <≤120
        chars>", else "Something went wrong.". Returns None
     CancelledError → close_inbox() (Stop and the deadline requeue the unread messages; shutdown drops them;
-       after /cancel the inbox is already closed and emptied); record_late_usage (the turn's own usage is not
-       recorded on a stop, its background calls' later usage is); user stop before the agent returned: partial answer;
+       after /cancel the inbox is already closed and emptied); record_spending (a stopped turn cost money too);
+       user stop before the agent returned: partial answer;
        status "🛑 Stopped." (user) / "🛑 Cancelled." (deadline, shutdown), unless it already became the
        answer/summary; re-raised
     finally → close_inbox() again (idempotent)
@@ -953,7 +1069,8 @@ topics: Telegram sets `reply_to_message` on every topic message to the topic's c
   `content.document_ref(path, title=name)` (the model reads the PDF itself); a larger or unparseable PDF →
   the old `media.describe_document` path (`_describe_fallback`, still counts `track_describe_used`) with the
   reason in the prompt. `media.TEXT_EXTENSIONS` → the file content in the prompt, capped at
-  `messages.TEXT_PROMPT_CAP` (30000 chars, "use read_file for the rest"). `media.OFFICE_EXTENSIONS`
+  `messages.TEXT_PROMPT_CAP` (30000 chars, "use read_file for the rest"); of a file over `safe_files.MAX_READ` only the
+  beginning is read (`media.text_start`). `media.OFFICE_EXTENSIONS`
   (.docx/.xlsx/.xls/.json) → `media.extract_document_text`, capped at `EXTRACTED_TEXT_CAP` (60000); longer or
   failed extraction → describe fallback. `on_document` reroutes video extensions to the video job and every
   `image_utils.IMAGE_EXTENSIONS` (jpg/jpeg/heic/heif/png/webp/gif/bmp) to the image job (single or album);
@@ -1073,7 +1190,7 @@ Bot API server below 10.4 no widget tools: 43 at the least):
 
 | Provider | Tools | Runs where |
 |---|---|---|
-| FileOperations | `list_files`, `create_file`, `read_file`, `download_file`, `download_webpage` (readable main content: `trafilatura.extract(include_tables=True)`, lazy import cached in `file_ops._TRAFILATURA`, BeautifulSoup page text when trafilatura is missing, raises or finds < `MIN_EXTRACTED_CHARS` 200 chars), `upload_to_s3`, `create_zip_archive`, `send_file_path_to_user_via_telegram` | bot process, paths resolved under `data/<uid>/` by `agents/paths.resolve_under` (escapes refused); the names download_file / download_webpage(save_to_file) / create_zip_archive write keep only their base name (`FileOperations._download_target` → `downloads/<name>`, so a link planted in downloads/ that points outside is refused) |
+| FileOperations | `list_files`, `create_file`, `read_file`, `download_file`, `download_webpage` (readable main content: `trafilatura.extract(include_tables=True)`, lazy import cached in `file_ops._TRAFILATURA`, BeautifulSoup page text when trafilatura is missing, raises or finds < `MIN_EXTRACTED_CHARS` 200 chars), `upload_to_s3`, `create_zip_archive`, `send_file_path_to_user_via_telegram` | bot process, paths resolved under `data/<uid>/` by `agents/paths.resolve_under` (escapes refused) and opened through `safe_files`; downloads through `safe_fetch` (public addresses only; files ≤ 200 MB in 10 min, pages ≤ 10 MB in 2 min; the default name is the URL's path without the query, `-2`, `-3` appended when the URL has a query and the name is taken; a failed download leaves an older file of that name alone); `read_file` ≤ 10 MB; `list_files` names a link as `<name> (link)` and never enters it; the names download_file / download_webpage(save_to_file) / create_zip_archive write keep only their base name (`FileOperations._download_target` → `downloads/<name>`, so a link planted in downloads/ that points outside is refused) |
 | FileOperations | `create_directory`, `delete_file` | the user's sandbox session (`run_command`), paths relative to `data/<uid>` |
 | SearchTools | `search_web` (Tavily), `deep_research` (Perplexity `sonar*`) | bot process, worker thread |
 | SearchTools | `memory_search` (query with `" | "` alternatives, case_sensitive, max_results 1..100 default 20): substring search over `conversations/*.json` (summary, topic, question, response), `profile.md` (field = section) and the text view of `transcripts/*.json` (user/assistant text only: no context blocks, tool results, thinking or media); JSON array of `{source, timestamp, topic, field, snippet}` newest first, or "No matches for …" | bot process, worker thread (reads every conversation file and transcript on each call through `agents.paths.regular_files`: a symlinked folder or file, or a FIFO, is skipped, because data/<uid> is the sandbox's workspace) |
@@ -1081,7 +1198,7 @@ Bot API server below 10.4 no widget tools: 43 at the least):
 | TerminalTools | `run_command` (bash syntax works), `run_shell_script` (+`network_enabled`, ignored in the session), `install_package` (package_name, manager apt\|pip; persisted and reinstalled at every session start) | the user's sandbox session (a one-off container when none can start) |
 | TimeTools | `get_time_in_timezone`, `list_timezones` | bot process |
 | ImageTools | `generate_image` (no `images` → generate, one → edit, several → compose; engine `auto`/`best`/`fast`/`story`; `format` png/jpeg/webp/`svg` (GPT Image 2.6: new drawings only, n=1); `complexity` low/medium/high (2.6, omitted = the model's default); edits: `regions` (boxes or circles (`shape`), fractions 0-1 or pixels; they only point at an area, the prompt says change it or keep it) and/or `markup` (a transparent PNG overlay, or a copy of the photo the user drew on: the drawing is what differs from the input, `MARKUP_DIFF_THRESHOLD`) → one transparent PNG the size of the prepared first input, uploaded as `markup`); `generate_animation` (prompt, `images` to animate (edits endpoint with `output_format=gif`), engine auto/best/fast → `ANIMATION_BACKENDS`, quality, aspect_ratio → `gif_pixel_size` (512 short edge: 1:1 512x512, 16:9 896x512; a photo keeps its shape), `frames` 2-16 (default 9), `frame_duration_ms` 20-2000 (default 200, rounded to 10), complexity; n=1; the GIF is read back (frames, timing) and a numbered frame sheet `<name>_frames.png` saved for `view_image`; delivered with `send_animation`); `edit_animation` (path to a GIF or a video; `edit_frame` + `edit_prompt` (the one model call: that frame as PNG through `images.edit`, fitted back), `frames` ("1-6", "1,3,5"), `reverse`, `boomerang`, `speed` / `frame_duration_ms`, `loop` (plays: 0 forever, 1 once), `output` gif\|mp4; applied in that order; always a new file `<stem>_edit_<hex>.gif`; a video becomes a GIF first: 10 s, 10 fps, ≤ 512 px); `generate_story_images`; `split_image_layers` (image, `elements` ≤ 5 named back to front, else `layers` 3-6 in all (default 4), size 1K/2K/4K (default 2K), thinking minimal/medium/high (default high): Nano Banana 3 with `ImageConfig(background="AUTO")`, the input's closest ratio (`NB3_ASPECT_RATIOS`: 1:4 / 4:1 / 1:8 / 8:1 too), 10 min request timeout; layer 0 = the inpainted opaque background (usually JPEG), 1..N = one element each on a transparent full-canvas PNG at its original position → `images/layers_<hex>_<i>.<ext>`, each sent as a document "Layer i · <name>", plus `layers_<hex>_sheet.png` (checkerboard tiles + an "all stacked" tile) for `view_image`; the result names each layer with `describe_alpha` (transparent?, coverage, bounding box) and notes a count that differs from the request, an opaque or empty layer, a size mismatch); `cut_out_objects` (image, `objects` 1-6, placement centered (default) \| original, `regions` (boxes or circles, fractions, one per object: drawn as red outlines on a second copy, `_marked_copy`, which the prompt calls Image 2 and only uses to find them), size: `ImageConfig(background="TRANSPARENT")`, thinking high for several objects or marks → `images/cutout_<hex>_<i>.png` + sheet) | bot process (SDK calls, PIL and ffmpeg in worker threads), never sandboxed, delivers each result itself once: a document, a GIF as an animation, an MP4 as a video |
-| VideoTools | `video_generator`, `image_to_video_generator`, `video_from_reference_images`, `video_interpolation_generator`, `video_extension_generator`; listed only while `models.VIDEO_TOOLS_ENABLED` (`VIDEO_TOOLS=auto`: on with Agent Platform credentials; listed dead tools were still called, each call a 404 plus two chat messages); off, `tools_schema` is `[]` (`all_tools_schema` keeps them) and `execute_tool` answers `VIDEO_UNAVAILABLE`; the two general ones say they are for an explicit video request only (animations: `generate_animation`). Veo runs on Google Cloud's Agent Platform (`video_tools.build_client`: `GOOGLE_VERTEX_CREDENTIALS` service account, else `GOOGLE_VERTEX_API_KEY` with `GOOGLE_CLOUD_PROJECT` (the key on the regional project-scoped address; Google takes it when the key is bound to a service account), else the key alone in express mode (Veo refuses that: `RESOURCE_PROJECT_INVALID`), else the Gemini API where no Veo answers); there `generate_audio` = `VEO_GENERATE_AUDIO` is set, pictures and the video to extend go inline (`types.Image/Video.from_file`; `files.upload` / `files.download` exist only on the Gemini API) and the result comes back as inline bytes; Google Cloud refusals get a hint (`error_hint`: `RESOURCE_PROJECT_INVALID`, 401 / `API_KEY_SERVICE_BLOCKED` for a key, 403, 404) | bot process (Veo in worker threads, async polling up to 5 min) |
+| VideoTools | `video_generator`, `image_to_video_generator`, `video_from_reference_images`, `video_interpolation_generator`, `video_extension_generator`; listed only while `models.VIDEO_TOOLS_ENABLED` (`VIDEO_TOOLS=auto`: on with Agent Platform credentials; listed dead tools were still called, each call a 404 plus two chat messages); off, `tools_schema` is `[]` (`all_tools_schema` keeps them) and `execute_tool` answers `VIDEO_UNAVAILABLE`; the two general ones say they are for an explicit video request only (animations: `generate_animation`). Veo runs on Google Cloud's Agent Platform (`video_tools.build_client`: `GOOGLE_VERTEX_CREDENTIALS` service account, else `GOOGLE_VERTEX_API_KEY` with `GOOGLE_CLOUD_PROJECT` (the key on the regional project-scoped address; Google takes it when the key is bound to a service account), else the key alone in express mode (Veo refuses that: `RESOURCE_PROJECT_INVALID`), else the Gemini API where no Veo answers); there `generate_audio` = `VEO_GENERATE_AUDIO` is set, pictures and the video to extend go inline (as bytes: `load_image` / `load_video`; `files.upload` / `files.download` exist only on the Gemini API) and the result comes back as inline bytes; Google Cloud refusals get a hint (`error_hint`: `RESOURCE_PROJECT_INVALID`, 401 / `API_KEY_SERVICE_BLOCKED` for a key, 403, 404) | bot process (Veo in worker threads, async polling up to 5 min) |
 | SMSTools | `send_sms` | bot process, worker thread |
 | UserInteractions | `send_user_telegram_message`, `send_voice_message`, `set_message_reaction`, `set_user_timezone` (IANA name or city/country alias via `timezones.valid_zone`; saves settings `timezone.name` in to_thread and returns the user's local time, `Error: unknown time zone …` otherwise), `schedule_reminder` (reminder_text; reminder_time `YYYY-MM-DD HH:MM[:SS]` read in the user's zone, or in the optional `timezone` param, unless it carries a `Z`/`±HH:MM` offset, which wins; reminder_type user\|agent; is_periodic + period_type hourly\|daily\|weekly\|monthly + period_interval; `weekdays` [0=Mon..6=Sun] for daily periodic reminders only, the first run moved to an allowed day by `first_allowed_trigger`; stores UTC plus the zone; confirms in local time; user reminders fire with snooze buttons, agent tasks run as scheduled tasks and may answer `<no_update/>`), `send_file_content_to_user_via_telegram`, `ask_user_choice` (question + 2-8 option buttons, waits for the tap up to `timeout_seconds` 30..900, default 300; returns `User chose: "<option>"`, `TYPED_DELIVERED` ("User answered in text instead of tapping a button: their message follows the tool results (a <user_message> block); read it as their reply to this question") when the user typed a plain text in that chat and topic instead and the running turn took it as a message, `User answered in text instead of tapping a button: "<text>"` when no turn took it, a no-answer notice or `Error: …`); its `prompt_notes` (static) tell the model to infer or ask for the zone once and save it, to schedule and confirm in local time, and to answer exactly `<no_update/>` on an uneventful scheduled run | bot process |
 | SubagentTools | `run_subagent` (task, tools subset, model main/fast, max_tool_calls) | bot process: a fresh `AgentAnthropic` with the same providers (registered ones included), empty non-persisted context, budget slice of the parent's `TurnBudget`, trace depth 1; main agent only (a subagent has no `run_subagent`); model "main" is `ANTHROPIC_MODEL` whatever the mode |
@@ -1232,13 +1349,21 @@ pip) and replayed once at every session start; a file the model writes with `cre
   `create_document` and the whole browser toolset (its own container). `list_files`, `read_file`,
   `create_file`, downloads, zip, S3, `memory_search`, the vision/profile tools, md/html rendering, MCP calls,
   `browser_confirm` / `browser_show_screenshot` / `sandbox_status` and every API-backed tool run in the bot
-  container, which is privileged with the Docker socket mounted, so every bot-side file operation inside
-  `data/<uid>` or `data/_sandbox/<uid>` (both writable by a container) goes through the link-safe helpers of
-  `sessions.py` (`real_dir`, `read_regular`, `write_new_file`, `move_download`; `_dir_size` walks the browser
+  container, which is privileged with the Docker socket mounted. A sandbox can replace any file or folder of
+  `data/<uid>` and `data/_sandbox/<uid>` with a link or a FIFO, at any moment, and a read, write or chmod that
+  followed it would act on its target as root. So every bot-side file operation there goes through
+  `app/safe_files.py` (settings, transcripts, reminders, uploads, media, embeddings, turn records, the file and
+  image tools, files sent to Telegram: `sender`'s own InputFile) or the helpers of `sessions.py` (`real_dir`,
+  `read_regular`, `write_new_file`, `move_download`; `_dir_size` walks the browser
   profile with `os.fwalk` from an `O_NOFOLLOW` descriptor; `_connect_unix` opens `ctl/` `O_NOFOLLOW` and the
-  socket `O_PATH | O_NOFOLLOW`, requires `S_ISSOCK` and connects through `/proc/self/fd`) or `agents.paths`
-  (`ensure_real_dir`, `regular_files`, `resolve_under`): a chmod, copy or read that followed a planted link
-  would act on its target as root. The shell session keeps `sudo` for apt;
+  socket `O_PATH | O_NOFOLLOW`, requires `S_ISSOCK` and connects through `/proc/self/fd`). A check before a plain
+  `open` is not enough (the file can change in between); a library that opens paths itself gets
+  `safe_files.local_copy` / `output_file`. ffmpeg goes by content, so its calls on user files carry a
+  `-format_whitelist` (a playlist named .mp4 would make it open the files it lists).
+  `tests/test_workspace_guard.py` fails on a plain file call in `app/`; a path the sandbox cannot reach says so in
+  a `# trusted path: <why>` comment. `data_guard.protect()` is the second layer: links under `data/` do not work for
+  the bot process at all, the admin's own included (a linked `mcp_servers.json` or certificate in `data/tls/` must
+  become a real file or be configured by its real path). The shell session keeps `sudo` for apt;
   the browser container has `no-new-privileges`; neither can reach private addresses while the egress filter
   is on. The users' MCP records (servers, static Bearer headers, cached tools, OAuth sign-ins) are bot-only state
   in `data/_mcp/<uid>.json`, like `data/_sandbox/<uid>/` outside every workspace: never mounted into a container,
@@ -1257,9 +1382,11 @@ pip) and replayed once at every session start; a file the model writes with `cre
   mounted into a container.
   The widget registry (`data/_widgets/<uid>.json`: which message each widget id names) is bot-only for the same
   reason: a record the sandbox could rewrite would point `update_widget` at another message. Edits always go to the
-  user's own chat (`chat_id = int(user_id)`); the HTML copies in `data/<uid>/widgets/` are written link-safe
-  (`ensure_real_dir`, then `O_EXCL | O_NOFOLLOW` relative to the folder's descriptor) and `send_widget(html_file=…)`
-  reads through `resolve_under` + `O_NOFOLLOW` (a regular file of at most 32 KB).
+  user's own chat (`chat_id = int(user_id)`); the HTML copies in `data/<uid>/widgets/` are written and
+  `send_widget(html_file=…)` reads (a regular file of at most 32 KB) through `safe_files`.
+  Still inside the workspace, so a user's own sandbox can read and rewrite them: `settings.json`, transcripts,
+  conversations, reminders, turn records. That affects only this user, but code must treat what it reads there as
+  untrusted input (types, sizes, ids), never as the bot's own state.
 
 ## Memory and on-disk data layout
 
@@ -1273,7 +1400,9 @@ data/
                                     limit_bonuses(user_id,amount,used,created_at), limit_resets(user_id,reset_at: the count starts there),
                                     reset_campaigns(audience all|<uid>,resets,expires_at,text,entities,report_*), reset_tickets(campaign_id,
                                     user_id,resets,used,expires_at,notice pending|sent|blocked|failed),
-                                    usage_events(user_id,timestamp,model,api_calls,input/output/cache_read/cache_write_tokens,tool_calls,duration_s,cost_usd)
+                                    usage_events(user_id,timestamp,model,api_calls,input/output/cache_read/cache_write_tokens,tool_calls,duration_s,cost_usd),
+                                    user_budgets(user_id,budget_usd: 0 = unlimited, no row = the default), day_budgets(day YYYY-MM-DD UTC,
+                                    budget_usd), notices(key,at: claim_notice)
   mcp_servers.json                  (or MCP_SERVERS_FILE) the admin's MCP servers, hand-edited, offered to every user, read-only in /mcp,
                                     never rewritten by the bot: {"servers": [{name, url, transport: "http"|"sse", headers: {...}, enabled}]};
                                     may be absent
@@ -1317,7 +1446,7 @@ data/
                                     "[YYYY-MM-DD] "), other "## Title" sections after them; ≤ 8 KB (oldest Notes rotated out); deleted
                                     when empty; edited only through bot/profile.ProfileStore (user_profile_* tools, /profile); read only
                                     as a regular file (read_regular_text: O_NOFOLLOW|O_NONBLOCK, so a symlink or
-                                    FIFO reads as empty), written via a mkstemp tmp file + os.replace; something the user wants
+                                    FIFO reads as empty), written through safe_files; something the user wants
                                     remembered for one forum topic goes into a section "## Topic <thread id>" (ProfileTools
                                     prompt_notes), shown in every topic like the rest
     topics.json                     {"topics": {"<thread id>": {name, implicit (Telegram's is_name_implicit: not chosen by the
@@ -1337,7 +1466,9 @@ data/
     transcripts/[topic_<thread>_]transcript.json
                                     transcript mode: {version, user_id, thread_id, created, updated, model, seeded_from,
                                     fingerprint, messages:[exact API messages, as sent]}; append-only, pruned only above
-                                    max_context_tokens; atomic write; in a live turn a tool-result user message may carry
+                                    max_context_tokens; atomic write; a file that is no longer JSON is copied to
+                                    transcript.json.broken before a fresh one replaces it, and a read ERROR (disk, too many open
+                                    files) fails the turn (Retry) rather than losing the history; in a live turn a tool-result user message may carry
                                     injected blocks behind its tool_result blocks (<user_message …> and its images/documents)
                                     and be followed by {"role": "system", "content": "<the bot's notice>"} (a background task
                                     ended); transcripts written before the system notices may hold <task_notification …> texts
@@ -1345,7 +1476,8 @@ data/
                                     IndexFlatIP(1536) over L2-normalized vectors (cosine) of "Topic/Question/Answer/Summary" texts with
                                     text-embedding-3-small; metadata.json = {version: 2, model, dimension, updated, items: [{question,
                                     answer (≤ 2000 chars each), timestamp, topic, text_hash}]}; a bare list (legacy) is treated as stale;
-                                    both files written tmp + os.replace
+                                    both written through safe_files (≤ 256 MB each); the index is serialize_index bytes, read by our own
+                                    parser (_index_from_bytes): FAISS would reserve whatever memory a planted header asks for
     turns/<turn id>.json, <turn id>.reasoning.txt
                                     one TurnRecord per turn (prompt = text view, prompt_blocks = media refs when the prompt had
                                     media, displayed answer, speak, thread_id, limit_reached, follow_ups, has_reasoning, error =
@@ -1359,14 +1491,16 @@ data/
                                     period_interval, last_triggered, next_trigger, enabled, [completed_at],
                                     [agent_response: the task's answer, "<no_update/>" after a quiet run], [processing_since],
                                     [timezone: IANA zone it was scheduled in, "" = UTC], [weekdays: [0..6], daily periodic only],
-                                    [last_result: quiet|answered], [quiet_runs: int], [snoozed_from: id of the periodic
-                                    reminder this one-off copy was snoozed from]}; written atomically under a per-user lock
+                                    [last_result: quiet|answered|paused], [quiet_runs: int], [snoozed_from: id of the periodic
+                                    reminder this one-off copy was snoozed from]}; written atomically under a per-user lock;
+                                    a file that is no JSON list is copied to reminders.json.broken-<UTC time> before update()
+                                    replaces it, one over 8 MB is never written over (update raises)
     images/                         image_<uuid>.jpg (uploads, full resolution, the path the prompt names) + image_<uuid>_v.jpg (the
                                     downscaled copy the model saw; Retry re-sends it, so it must stay), video_frame_<uuid>.jpg,
                                     generated_*/transformed_*/composed_*/gpt_generated_*/gpt_edited_*/story_image_*,
                                     sunburst_*/flare_* (stills, .svg too), sunburst_anim_*/flare_anim_*.gif (generate_animation),
                                     <stem>_edit_<hex>.gif (edit_animation), <gif stem>_frames.png (the frame sheet of each GIF);
-                                    transient: edit_input_*, markup_*.png, frame_input_*.png, .convert_*.gif
+                                    converted uploads, drawn marks and other steps are private temp files (gall-*), not here
     videos/                         video_<uuid>.mp4 (uploads), veo3_*.mp4, <gif stem>_<hex>.mp4 (edit_animation output mp4)
     audio/, documents/              uploads under their ORIGINAL file names (documents lowercased) → re-uploads overwrite;
                                     documents/ also holds create_document outputs <name>.<md|html|pdf|docx|xlsx> (-2, -3 on a clash)
@@ -1393,12 +1527,14 @@ Memory semantics worth knowing before touching `ChainOfThoughtAgent.generate_res
   Conversation summaries and the FAISS index are shared across threads. The `<context>` block names the topic
   (`ChainOfThoughtAgent._topic_line`, transcript and legacy mode); the profile is shared, with "Topic <id>" sections
   for what belongs to one topic.
-- Summaries are read with `Path.glob` (unsorted) and sliced
+- Summaries are read oldest first (by file name) and sliced
   `[:-dialog_history.size][-summarization_history.size:]`. Sizes come clamped 1..50 from the UI;
   a hand-edited `dialog_history.size` of 0 yields nothing, and `summarization_history.size` of 0
   injects **every** conversation file.
 - Old conversation files without `summary`/`topic`/`timestamp` are tolerated; unreadable JSON is
-  skipped. There is no migration. The conversation filename embeds the raw Haiku "topic" unsanitized.
+  skipped. There is no migration. The conversation filename embeds the Haiku "topic" reduced to safe characters
+  and 160 bytes (`agents.main.topic_file_name`). The short-term memory files read as empty, with a warning, when
+  they are a link, a FIFO, broken, over 32 MB or hold something that is no message (`_read_memory`).
 - Persistence at the end of a turn is wrapped in try/except: a failed Haiku topic/summary or
   embedding call is logged and the answer is still delivered (previously the user saw an error).
   `_save_conversation` embeds AFTER the Haiku topic and summary exist (`add_conversation(question, answer,
@@ -1482,7 +1618,7 @@ Memory semantics worth knowing before touching `ChainOfThoughtAgent.generate_res
   memory lines the transcript has not shown yet are included, so the previous turn is a cache read.
   `ToolTrace.add_usage(usage, model)` accumulates `usage` per turn and per model; the status line shows the
   cached share and an estimated cost (`models.MODEL_PRICES`, cache reads ×0.1 or ×0.05 per `CACHE_READ_MULTIPLIERS`, writes ×1.25), and
-  `agent_runner.record_usage` stores one `usage_events` row per model (plus, through `record_late_usage`, one row
+  `agent_runner.record_usage` stores one `usage_events` row per model (plus one row
   per later addition from a call still running in the background); `/stats` (admin) shows tokens, cost
   and top spenders, per day too (`get_daily_series`, the dashboard's cost chart); `/usage` shows the user their
   own numbers (`get_user_usage_summary`). The OpenAI critique call is added to the turn's trace; the GPT
@@ -1494,8 +1630,13 @@ Memory semantics worth knowing before touching `ChainOfThoughtAgent.generate_res
   `VEO_DEFAULT_SECONDS` / `VEO_EXTENSION_SECONDS` are assumed). That cost is stored as the bucket's `cost_usd`,
   which `ToolTrace.model_cost` prefers over `MODEL_PRICES`. Gemini image calls split `candidates_tokens_details`
   into image output (`IMAGE_TOKEN_PRICES`) and text output, thinking tokens included (`IMAGE_TEXT_OUTPUT_PRICES`).
-  Haiku side calls (topic/summary/classifier), the judge, Claude image/document descriptions, Whisper and
-  embeddings are not counted.
+  The fast-model calls around the loop (classifier, quick answer, topic, summary, prune summaries:
+  `ChainOfThoughtAgent._count_fast_call`), the judge, Tavily (model name `tavily`, `TAVILY_USD_PER_CREDIT`) and
+  Perplexity (`usage.cost.total_cost`, else `PERPLEXITY_USD_PER_CALL`) are in the trace too. Whisper, TTS and the
+  Claude descriptions of `bot/media.py` are recorded with `bot.spend.record` (a row of their own). Not counted:
+  embeddings, SMS, S3, the server. Every new paid call must be recorded one of these ways, or the dollar budgets
+  (see "Spending limits") do not see it; a model without a price counts as $0 (`models.unpriced_models()`, a
+  WARNING at startup).
   Legacy mode still has no caching (its system prompt embeds the time).
 
 ## User settings (`data/<uid>/settings.json`)
@@ -1623,6 +1764,8 @@ SearchTools and the embeddings `OpenAI` are per instance; ElevenLabs is per call
 | `MCP_TOKEN_KEY` (unset) | bot/mcp_store (first use) | Fernet key (urlsafe base64 of 32 bytes) encrypting stored MCP OAuth tokens and client registrations; a PROD secret, generated once; unset → `data/.mcp_token_key` (generated, WARNING) |
 | `MCP_TOKEN_KEY_OLD` (unset) | bot/mcp_store | comma-separated decrypt-only keys (rotation: values move to `MCP_TOKEN_KEY` on their next write); an invalid key is logged and skipped |
 | `COMPOSE_PROFILES`, `CLOUDFLARE_TUNNEL_TOKEN` | docker compose (from `.env`) | `COMPOSE_PROFILES=tunnel` starts the `cloudflared` service with `TUNNEL_TOKEN=$CLOUDFLARE_TUNNEL_TOKEN` (the bot ignores both) |
+| `USER_BUDGET_USD` (25), `DAILY_BUDGET_USD` (50), `MAX_AGENT_TASKS` (10) | bot/config (read once at import; blank or not a number = the default) | spending limits: per user over 30 days, everyone together per UTC day (a `$` is allowed, estimates from `models.py`), scheduled agent tasks per user; 0 = none; see "Spending limits" |
+| `LOG_CONTENT` (false) | content_log (read at each line) | true = chat texts, tool arguments and error texts go into the log (one WARNING at startup); debugging on one's own machine only |
 | `MAX_CONCURRENT_TURNS` (8), `TURN_TIMEOUT_SECONDS` (1800), `DROP_PENDING_UPDATES` (true) | bot/config | queue caps, see "Queues" |
 | `MESSAGE_WINDOW_SECONDS` (1.5) | bot/config (read once at import; blank or not a number = 1.5, negative = 0) | the message window: a message that does not join a running turn waits this long for the next one of its chat and topic, each new one extends it (at most `messages.MESSAGE_WINDOW_MAX` 30 s), and they become one turn; 0 = off (every message queued at once, as before); `tests/conftest.py` sets 0 |
 | `TOOL_BACKGROUND_AFTER_SECONDS` (30) | agents/main (read once at import; blank or not a number = 30 with a printed warning for the latter, negative = 0) | live turns: a tool call still running after this many seconds moves to the background (`_watch_call`); 0 = no time trigger, a call still moves when the user writes meanwhile (`BACKGROUND_ON_MESSAGE_AFTER` 3 s, not configurable) |
@@ -1690,8 +1833,9 @@ name; a new temp dir needs its own `.gitignore` line).
   `setp_` (settings page, incl. `setp_preset_<name>`, `setp_ui_advanced`), `reminder_`/`reminders_`, `noop`,
   `queue_cancel`, `queue_stop_<job token>` (Stop in the status), `ask_<qid>_<i>` (ask_user_choice),
   `turn_<retry|cont|listen|reason>_<turn id>` / `turn_fu_<turn id>_<i>` (turn buttons; a `turn_` catch-all
-  answers "expired"), `stats_`, `grant_bonus_<uid>` / `grant_resets_<uid|all>` / `grant_<action>_<token>[_<value>]`
-  (`grants_ui.grant_button`), `usage_refresh`, `usage_show`, `usage_reset`, `usage_resetyes_<left>` (`usage_ui.usage_button`
+  answers "expired"), `stats_`, `grant_bonus_<uid>` / `grant_resets_<uid|all>` / `grant_budget_<uid>` / `grant_setbudget_<uid>_<usd|default>`
+  / `grant_askadd_<uid>_<n>` / `grant_askbudget_<uid>_<usd>` / `grant_askno_<uid>` / `grant_day_<YYYY-MM-DD>_<usd>` /
+  `grant_<action>_<token>[_<value>]` (`grants_ui.grant_button`), `usage_refresh`, `usage_show`, `usage_reset`, `usage_resetyes_<left>`, `usage_ask` (`usage_ui.usage_button`
   matches `usage_`), `profile_`
   (`profile_refresh`, `profile_clear`, `profile_clear_yes`, `profile_cancel` → `profile_ui.profile_button`),
   `mcp_<action>[_<name>]` (`mcp_toggle_`, `mcp_refresh_`, `mcp_remove_` → confirm `mcp_rm_` / `mcp_back`,
@@ -1797,8 +1941,8 @@ name; a new temp dir needs its own `.gitignore` line).
   to the bonuses (oldest first, only events after the bonus was given), so a bonus is spent only once the limit is used
   up and those actions never count again. A limit reset is a ticket the user spends in `/usage` (or from the "limit
   reached" answer); `use_reset` takes the number of tickets the button showed, so a double tap spends one. `/usage` (ui router,
-  no quota check) shows the user the same meter; for admins `check_user_limits` returns `used=0`, so it
-  shows the summary's `actions` count next to "unlimited".
+  no quota check) shows the user the same meter; for admins `get_quota` returns `used=0`, so it
+  shows the summary's `actions` count next to "unlimited". The dollar budgets are separate: see "Spending limits".
 - `/mcp add` with a token deletes the command message (best effort) as soon as a token is present, before
   validation; server names (`^[a-z0-9][a-z0-9_-]{0,31}$`, lower-cased) go raw inside code spans in the
   legacy-Markdown page, every other user-derived string is escaped, URLs are shown without user info/query.
@@ -1821,8 +1965,13 @@ name; a new temp dir needs its own `.gitignore` line).
   (a fake bot in tests needs `__call__`). aiogram's session drops falsy fields (`if not value: continue`), so an
   empty string cannot clear a widget's state: `state_value` sends `"null"` instead, and False flags or 0 sizes are
   simply not sent (= the defaults).
-- Logging: `logging.getLogger(__name__)` in the `bot` package; `agents/main.py` is still
-  `print`-only and dumps every API response and tool result to stdout. Nothing writes log files.
+- Logging: `logging.getLogger(__name__)` everywhere, never `print` (`tests/test_private_logs.py` checks both). **The
+  log never holds what a user or the model wrote**: questions, answers, tool arguments and results, prompts,
+  commands, file contents, search queries, names of files. Log the user id, tool names, sizes, counts, durations,
+  and pass text through `content_log.show` and exceptions through `content_log.error` (an API error quotes the
+  request). `LOG_CONTENT=true` puts the text back, for debugging on one's own machine only. Nothing writes log
+  files; Docker keeps the bot's output (rotated, see docker-compose.yml). GitHub Actions logs of a public
+  repository are public: a deploy prints only allow-listed startup lines (`deploy/remote_deploy.sh`).
 
 - **Widgets: the HTML is frozen, the state is not.** A widget's HTML never changes after `sendWidget` (no edit
   replaces it): a new layout is a new widget, and old messages keep the old one. Only `chat_data` / `public_data`
@@ -1906,7 +2055,7 @@ name; a new temp dir needs its own `.gitignore` line).
   needs a restart); `reminders_store.zone_or_utc` falls back to UTC with a warning for a stored name this host
   does not know. `to_utc` takes a trailing `Z`/`±HH:MM` as given, so a model that writes UTC times with a `Z`
   is not shifted twice.
-- Quiet scheduled runs still cost: `track_message_sent`, the tool calls and the usage rows are recorded before
+- Quiet scheduled runs still cost (dollars and actions): `track_message_sent`, the tool calls and the usage rows are recorded before
   `run_turn` looks at the marker, and the turn is stored in memory (see "Memory semantics"), so an hourly quiet
   task grows the transcript until `prune` summarizes it. A user message such a run read is in that stored turn
   AND in the requeued turn after it, so the transcript holds it twice. The `agent_response` of a periodic task is overwritten
@@ -1916,7 +2065,7 @@ name; a new temp dir needs its own `.gitignore` line).
 - `stats_ui.py` imports `stats` at module level, so importing `bot.handlers` creates `data/stats.db`
   in the cwd (the other modules import it lazily).
 - Dead code: `JudgeResponse`, `tavily_client` in `agents/main.py`, `describe_document_openai` was removed;
-  `ToolIntegrator.patch_search_tools` only logs. `bot.limits.check_user_limits` is blocking SQLite with a
+  `ToolIntegrator.patch_search_tools` only logs. `bot.limits.admit` is blocking SQLite with a
   side effect (`ensure_user_limit` inserts the default row): outside the middleware call it in `to_thread`.
 - `MCPTools` reads the user's `data/_mcp/<uid>.json` and the admin cache synchronously on the first `tools_schema`
   access, i.e. on the event loop at turn start (KB-sized files, fine; do not grow them). The very first load of a
@@ -1929,7 +2078,8 @@ name; a new temp dir needs its own `.gitignore` line).
   to_thread; an unresolvable name passes) before every discovery and call of a non-admin user's server, which also
   covers records that never went through `validate_url` (moved from the old workspace file). The admin (shared
   servers and the admin's own `/mcp add`) may use http and private hosts. Not pinned: httpx resolves again (a DNS
-  rebinding window). `download_file` / `download_webpage` still reach any host. Tests stub `mcp_store._resolve`.
+  rebinding window). `download_file` / `download_webpage` go through
+  `safe_fetch`, which connects to the address it checked. Tests stub `mcp_store._resolve`.
   Every request of a non-admin user's MCP connection also passes `oauth_flow.request_guard` (an httpx2 request event
   hook, which httpx2 runs for the OAuth flow's own requests too): https only, and every host other than the server's
   own (already checked) through `check_public_host` once per connection; a refused request raises `UnsafeEndpoint`
@@ -2204,7 +2354,7 @@ name; a new temp dir needs its own `.gitignore` line).
 - Typed text is masked wherever people see a call: `type`'s `text` and `form_input`'s `value`
   (`browser_tools.TYPED_INPUTS`) show as `<N characters>` in the trace (status line, rich summary args JSON:
   `main.display_input` → `masked_input`) and the reasoning file (`agent_runner._call_args`). The request and the
-  stored `tool_use` keep the real value (append-only), and so do stdout (`print("\nResponse:", response)`), the
+  stored `tool_use` keep the real value (append-only), and so do the
   transcript and the conversation files.
 - Veo with an Agent Platform **API key**: in express mode (no project) the first live call failed with 400
   `RESOURCE_PROJECT_INVALID` (Veo needs a project-scoped resource), so with `GOOGLE_CLOUD_PROJECT` the key is sent to
@@ -2245,7 +2395,7 @@ name; a new temp dir needs its own `.gitignore` line).
   a question still open after the turn would take the user's next text as its answer.
 - A call moved to the background outlives its turn: Stop never cancels it (only `/cancel`, `cancel_task`, a
   failure of the turn that adopted it and shutdown do), its usage after the turn's `record_usage` (a subagent's API
-  tokens, an image or video cost) reaches the same trace and is recorded through `trace.on_late_usage`, one
+  tokens, an image or video cost) reaches the same trace and is recorded through `trace.on_late_usage` (`ToolTrace.settle`), one
   `usage_events` row per addition with `tool_calls` 0 (the `track_tool_used` row was written when the call
   started), and a backgrounded `run_subagent` stops editing the status message (`SubagentTools._status_hook` checks
   `task_tools.in_background()`), since its turn's status may already be the summary. Background tasks live in
@@ -2382,6 +2532,10 @@ name; a new temp dir needs its own `.gitignore` line).
 - **Notify many users**: put the messages into an outbox table and let `bot/broadcast.py` send them (`kick`); never loop
   over users with `bot.send_message` (past ~30 messages/s every call of the bot gets a 429, answers to users included) and
   never start a second sender next to it. One message to one user: `broadcast.deliver`.
+- **Add a paid call or an expensive tool**: put its cost into the turn's trace (`trace.add_usage(usage, model=, cost_usd=)`)
+  or, outside a turn, into a row of its own (`bot.spend.record`), with the price in `models.py` (`unpriced_models` warns at
+  startup); a call that costs more than a few cents also gets an estimate in `models.estimate_tool_cost`, so it is refused
+  when the money is not left (`tests/test_spend.py`, `tests/test_budget_stop.py`).
 - **Add a background job**: an `async` loop started from `bot/app.py:on_startup` and appended to
   `runtime.background_tasks`; to run the agent from it, submit a `Job` to `runtime.queue`.
 - **Add an image engine**: a row in `models.IMAGE_BACKENDS` (model id, provider, which operations and knobs it

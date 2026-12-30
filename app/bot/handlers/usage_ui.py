@@ -10,6 +10,9 @@ like everyone else.
 ``usage_resetyes_<left>`` spends one, but only while the user still has exactly ``<left>``, so a
 double tap costs one. ``usage_show`` (under the admin's notifications) sends the page as a new message.
 
+"🙋 Ask for more" (``usage_ask``, also under the "limit reached" answer) sends the admin one request
+with buttons that give it (``grants_ui.send_request``), at most one a day per user.
+
 The numbers: ``StatsTracker.get_user_usage_summary`` (requests, answers, tool calls, media
 described, tokens, cost) and ``get_user_workspace_size`` (a directory walk), both blocking and run
 in worker threads; ``bot.limits.get_quota`` for the limit, bonus and limit resets (SQLite too);
@@ -26,15 +29,16 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+import content_log
+from bot import notices, timezones
 from bot import stats_report as sr
-from bot import timezones
 from bot.config import config
 from bot.jobs import user_zone
-from bot.limits import LIMIT_WINDOW_DAYS, Quota, get_quota, plural
+from bot.limits import LIMIT_WINDOW_DAYS, Quota, get_quota, limit_reached_text, plural
 from bot.ui import answer_md, edit_md, escape_markdown
 from reminders_store import reminders_store
 
@@ -47,6 +51,8 @@ REFRESH = "usage_refresh"
 SHOW = "usage_show"
 RESET = "usage_reset"
 RESET_YES = "usage_resetyes_"
+ASK = "usage_ask"
+ASK_HOURS = 24  # one request per user in this time
 ACTIVE_STATUSES = ("pending", "processing")  # as /reminders counts them
 HINT = "💡 _/settings → Fast preset lowers cost_"
 ERROR_TEXT = "❌ Could not load your usage right now. Try again in a moment."
@@ -104,6 +110,10 @@ def quota_line(view: UsageView) -> str:
     return f"Actions {sr.meter(q.used, q.limit)} {sr.fmt_int(q.used)}/{sr.fmt_int(q.limit)}"
 
 
+def budget_lines(quota: Quota) -> list[str]:
+    return [] if quota.budget_usd is None else [f"Budget {sr.fmt_money(quota.spent_usd)} of {sr.fmt_money(quota.budget_usd)}"]
+
+
 def grant_lines(view: UsageView) -> list[str]:
     """What the admin gave, in words, below the numbers (legacy Markdown)."""
     q = view.quota
@@ -152,26 +162,29 @@ def render(view: UsageView) -> str:
     ])
     # One table per group keeps the value column aligned across the whole block.
     rows = [row for group in groups for row in group + [["", ""]]][:-1]
-    lines = [quota_line(view), ""] + sr.table(rows, "lr")
+    lines = [quota_line(view), *budget_lines(view.quota), ""] + sr.table(rows, "lr")
     lines = [sr.trim(line, sr.LINE_WIDTH) for line in lines]
     header = f"📊 *Your usage* · last {s['days']} days · {view.generated_at:%H:%M} UTC"
-    return "\n".join([header, sr.code_block(lines), *grant_lines(view), HINT])
+    blocked = [] if view.quota.allowed else [escape_markdown(limit_reached_text(view.quota, view.zone, reset_hint=False))]
+    return "\n".join([header, sr.code_block(lines), *blocked, *grant_lines(view), HINT])
 
 
-def keyboard(quota: Quota | None = None) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(text="🔄 Refresh", callback_data=REFRESH)]]
+def keyboard(user_id: str, quota: Quota | None = None) -> InlineKeyboardMarkup:
+    buttons = [InlineKeyboardButton(text="🔄 Refresh", callback_data=REFRESH)]
+    if quota is not None and notices.can_ask(user_id, quota):
+        buttons.insert(0, notices.ASK_BUTTON)
     if quota is not None and quota.can_reset:
-        rows.insert(0, [InlineKeyboardButton(text="🎟 Use a limit reset", callback_data=RESET)])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+        buttons.insert(0, notices.RESET_BUTTON)
+    return InlineKeyboardMarkup(inline_keyboard=[[b] for b in buttons])
 
 
 async def usage_page(user_id: str) -> tuple[str, InlineKeyboardMarkup]:
     try:
         view = await collect(user_id)
-        return render(view), keyboard(view.quota)
-    except Exception:  # noqa: BLE001 - the Refresh button stays, so this is not a dead end
-        logger.exception("Collecting the usage of %s failed", user_id)
-        return ERROR_TEXT, keyboard()
+        return render(view), keyboard(user_id, view.quota)
+    except Exception as e:  # noqa: BLE001 - the Refresh button stays, so this is not a dead end
+        logger.error("Collecting the usage of %s failed: %s", user_id, content_log.error(e))
+        return ERROR_TEXT, keyboard(user_id)
 
 
 # ---- limit resets ---------------------------------------------------------------
@@ -202,6 +215,31 @@ async def use_reset(message: Message, user_id: str, expected_left: int) -> None:
     await edit_md(message, f"✅ *Your limit was reset.*\n\n{text}" if done else text, markup)
 
 
+# ---- asking for more --------------------------------------------------------------
+async def ask_for_more(bot: Bot, user_id: str) -> str:
+    """Send the admin the user's request; returns what to tell the user (an alert, 200 characters)."""
+    from bot.handlers import grants_ui  # imports stats
+
+    quota = await asyncio.to_thread(get_quota, user_id)
+    if quota.allowed:
+        return "Nothing is used up right now. You can go on."
+    if not notices.can_ask(user_id, quota):
+        return limit_reached_text(quota, await asyncio.to_thread(user_zone, user_id))
+    key = f"ask:{user_id}"
+    if not await asyncio.to_thread(_tracker().claim_notice, key, ASK_HOURS):
+        return "You have already asked. The admin gets one request a day from you."
+    sent = False
+    try:
+        sent = await grants_ui.send_request(bot, user_id, quota)
+    finally:
+        if not sent:
+            await asyncio.to_thread(_tracker().clear_notice, key)
+    if not sent:
+        return "❌ Your request did not reach the admin. Try again later."
+    logger.info("%s asked the admin for more: %s used up", user_id, quota.blocked_by)
+    return "🙋 The admin got your request. You'll get a message with the answer."
+
+
 # ---- handlers -----------------------------------------------------------------
 @router.message(F.text, Command("usage"))
 async def usage_command(message: Message, user_id: str) -> None:
@@ -211,14 +249,18 @@ async def usage_command(message: Message, user_id: str) -> None:
 @router.callback_query(F.data.startswith("usage_"))
 async def usage_button(callback: CallbackQuery, user_id: str) -> None:
     """🔄 Refresh and the limit-reset buttons edit the message they are on; 📊 My limits (under a
-    notification, which stays) sends the page as a new message."""
+    notification, which stays) sends the page as a new message; 🙋 Ask for more answers with an alert."""
+    data = callback.data or ""
+    asked = await ask_for_more(callback.bot, user_id) if data == ASK and callback.bot is not None else None
     try:
-        await callback.answer()
-    except Exception as e:  # noqa: BLE001 - an old query; the refresh still happens
-        logger.debug("Could not answer the usage button: %s", e)
-    if not isinstance(callback.message, Message):
+        await callback.answer(asked, show_alert=bool(asked))
+    except Exception as e:  # noqa: BLE001 - an old query; the rest still happens
+        logger.debug("Could not answer the usage button: %s", content_log.error(e))
+        if asked and isinstance(callback.message, Message):
+            await callback.message.answer(asked)
+    if data == ASK or not isinstance(callback.message, Message):
         return
-    message, data = callback.message, callback.data or ""
+    message = callback.message
     if data == REFRESH:
         await edit_md(message, *await usage_page(user_id))
     elif data == SHOW:

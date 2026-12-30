@@ -17,14 +17,14 @@ never sandboxed: ``tool_integrator.py`` must never name this class or its method
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
-import os
 import re
 import secrets
-import stat
 from pathlib import Path
 from typing import Any
 
+import safe_files
 from bot import widgets
 
 logger = logging.getLogger(__name__)
@@ -398,45 +398,27 @@ class WidgetTools:
         if target is None:
             return None, f"Error: html_file not found in your workspace: {path}"
         try:
-            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as f:
-                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                    return None, f"Error: html_file is not a regular file: {path}"
-                raw = f.read(widgets.MAX_HTML_BYTES + 1)
+            return safe_files.read_bytes(target, widgets.MAX_HTML_BYTES).decode("utf-8"), None
+        except safe_files.UnsafePath:
+            return None, f"Error: html_file is not a regular file: {path}"
         except OSError as e:
+            if e.errno == errno.EFBIG:
+                return None, f"Error: html_file is over {widgets.MAX_HTML_BYTES} bytes; a widget must be smaller."
             return None, f"Error: could not read html_file {path}: {e.strerror or e}"
-        if len(raw) > widgets.MAX_HTML_BYTES:
-            return None, f"Error: html_file is over {widgets.MAX_HTML_BYTES} bytes; a widget must be smaller."
-        try:
-            return raw.decode("utf-8"), None
         except UnicodeDecodeError:
             return None, "Error: html_file is not UTF-8 text."
 
     def _save_html(self, name: str, html: str) -> str | None:
         """A copy of the sent HTML in the workspace (``widgets/<name>-<hex>.html``), for later edits;
-        None when it cannot be written (logged). Link-safe: the folder is made real by
-        ``ensure_real_dir`` and the file created ``O_EXCL | O_NOFOLLOW`` relative to it."""
-        from agents.paths import ensure_real_dir
-
+        None when it cannot be written (logged)."""
+        file_name = f"{_slug(name)}-{secrets.token_hex(4)}.html"
         try:
-            self.base.mkdir(parents=True, exist_ok=True)
-            folder = ensure_real_dir(self.base / HTML_DIR, 0o777)
-            dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                for _ in range(5):
-                    file_name = f"{_slug(name)}-{secrets.token_hex(3)}.html"
-                    try:
-                        fd = os.open(file_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
-                    except FileExistsError:
-                        continue
-                    with os.fdopen(fd, "w", encoding="utf-8") as f:
-                        f.write(html)
-                    return f"{HTML_DIR}/{file_name}"
-            finally:
-                os.close(dir_fd)
+            folder = safe_files.ensure_dir(self.base / HTML_DIR, 0o777)
+            safe_files.write_text(folder / file_name, html)
         except OSError as e:
             logger.warning("Could not save the widget HTML of %s: %s", self.user_id, e)
-        return None
+            return None
+        return f"{HTML_DIR}/{file_name}"
 
     # ---- update_widget -------------------------------------------------------------------------
     async def _update(self, args: dict[str, Any]) -> str:

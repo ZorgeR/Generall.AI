@@ -23,6 +23,7 @@ import copy
 import logging
 from datetime import datetime, timezone
 
+import content_log
 from agents.task_tools import in_background
 from agents.trace import TurnBudget
 from models import ANTHROPIC_MODEL, ANTHROPIC_MODEL_FAST
@@ -138,6 +139,7 @@ class SubagentTools:
         child.budget = budget
         child.inbox = None       # the user's messages go to the main loop only
         child.background = None  # the child's own calls always run to their end
+        child.spend = getattr(self.parent, "spend", None)  # the turn's money is one purse
         return child
 
     def _status_hook(self):
@@ -172,6 +174,10 @@ class SubagentTools:
         if remaining <= 0:
             return "Error: no tool-call budget left for a subagent; answer with what you already have."
         budget = TurnBudget(limit=min(requested, remaining))
+        spend = getattr(self.parent, "spend", None)
+        used_up = await spend.exhausted() if spend is not None else None  # several may start in one message
+        if used_up:
+            return f"Error: the subagent was not started: {used_up}. Answer with what you already have."
 
         allowed: set[str] | None = None
         if isinstance(args.get("tools"), list) and args["tools"]:
@@ -186,7 +192,8 @@ class SubagentTools:
 
         child = self._child(model, allowed, budget)
         system = SUBAGENT_SYSTEM.format(now=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
-        logger.info("Subagent start (model=%s, budget=%d, tools=%s): %.80s", model, budget.limit, sorted(allowed) if allowed else "all", task)
+        logger.info("Subagent start for %s (model=%s, budget=%d, tools=%s): %s", self.parent.user_id, model, budget.limit,
+                    sorted(allowed) if allowed else "all", content_log.show(task))
         try:
             text, _ = await child.generate_response(
                 messages=[{"role": "user", "content": task}],
@@ -200,5 +207,5 @@ class SubagentTools:
         finally:
             if parent_budget is not None:
                 parent_budget.take(budget.used)
-        logger.info("Subagent done: %d tool calls, %d chars", budget.used, len(text or ""))
+        logger.info("Subagent done for %s: %d tool calls, report %s", self.parent.user_id, budget.used, content_log.show(text))
         return (text or "").strip() or "The subagent finished without a text report."

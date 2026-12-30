@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import asyncio
 import html
+import os
 import re
 import threading
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List
 
+import safe_files
 from agents import web_tools
 
 FORMATS = ("md", "html", "pdf", "docx", "xlsx")
@@ -83,7 +85,7 @@ def unique_path(directory: Path, stem: str, suffix: str) -> Path:
     with _reserved_lock:
         candidate = directory / f"{stem}{suffix}"
         n = 2
-        while candidate.exists() or candidate in _reserved:
+        while os.path.lexists(candidate) or candidate in _reserved:
             candidate = directory / f"{stem}-{n}{suffix}"
             n += 1
         _reserved.add(candidate)
@@ -181,20 +183,20 @@ class DocumentTools:
         output = unique_path(self.documents_path, stem, f".{fmt}")
         try:
             if fmt == "md":
-                output.write_text(markdown_with_title(title, content), encoding="utf-8", newline="\n")
+                safe_files.write_text(output, markdown_with_title(title, content))
             elif fmt == "html":
-                output.write_text(render_markdown_html(title, content), encoding="utf-8", newline="\n")
+                safe_files.write_text(output, render_markdown_html(title, content))
             else:
                 error = self._render_in_sandbox(fmt, title, content, output)
                 if error:
                     return f"Error: {error}"
-            if not output.exists():
+            if not safe_files.is_file(output):
                 return f"Error: the {fmt} renderer produced no file"
         finally:
             release_path(output)
 
         rel = output.relative_to(self.base_path).as_posix()
-        size_kb = max(1, round(output.stat().st_size / 1024))
+        size_kb = max(1, round(safe_files.stat(output).st_size / 1024))
         return f"Document saved to {rel} ({size_kb} KB){self._deliver(output, title)}"
 
     def _render_in_sandbox(self, fmt: str, title: str, content: str, output: Path) -> str | None:
@@ -202,7 +204,7 @@ class DocumentTools:
         source_ext = ".html" if fmt == "pdf" else ".md"
         source = self.documents_path / f".render_{uuid.uuid4().hex[:8]}{source_ext}"
         text = render_markdown_html(title, content) if fmt == "pdf" else content
-        source.write_text(text, encoding="utf-8", newline="\n")
+        safe_files.write_text(source, text)
         args = [
             "--format", fmt,
             "--input", source.relative_to(self.base_path).as_posix(),
@@ -219,7 +221,7 @@ class DocumentTools:
             return f"could not start the sandbox renderer: {e}"
         finally:
             try:
-                source.unlink()
+                safe_files.unlink(source)
             except OSError:
                 pass
         data = web_tools.last_json_line(logs)

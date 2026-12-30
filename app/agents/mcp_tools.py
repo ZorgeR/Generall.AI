@@ -53,6 +53,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
+import content_log
 from agents import content
 from bot import mcp_store, oauth_flow
 
@@ -208,13 +209,19 @@ def redact_urls(message: str) -> str:
     return _URL_RE.sub(one, message)
 
 
+def first_leaf(exc: BaseException) -> BaseException:
+    """What failed inside anyio's task groups, which wrap it in ExceptionGroups."""
+    seen = 0
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions and seen < 10:
+        exc = exc.exceptions[0]
+        seen += 1
+    return exc
+
+
 def error_reason(exc: BaseException) -> str:
     """A short plain reason: the first leaf of an ExceptionGroup, the class name when the message is
     empty, URLs without their query string."""
-    seen = 0
-    while isinstance(exc, BaseExceptionGroup) and exc.exceptions and seen < 10:  # anyio task groups wrap failures
-        exc = exc.exceptions[0]
-        seen += 1
+    exc = first_leaf(exc)
     if isinstance(exc, asyncio.TimeoutError):
         return "timed out"
     message = redact_urls(_HTTPX_HINT_RE.sub("", str(exc))).strip()
@@ -533,7 +540,9 @@ class MCPTools:
             if isinstance(e, (KeyboardInterrupt, SystemExit)):
                 raise
             reason = error_reason(e)
-            logger.warning("MCP call %s (%s) failed for %s: %s", tool_name, server.get("url"), self.user_id, reason)
+            # The server's name, not its address: the path of a hosted server's URL can be its password.
+            logger.warning("MCP call %s (%s) failed for %s: %s", tool_name, server.get("name"),
+                           self.user_id, content_log.error(first_leaf(e)))
             await self._remember_error(server, reason)
             return f"Error: MCP server {server['name']} unreachable: {reason}"
         if server.get("error"):

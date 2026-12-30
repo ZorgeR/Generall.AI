@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 
-from bot import background, broadcast, oauth_flow, oauth_web, runtime, widgets
+import content_log
+import models
+from bot import background, broadcast, limits, notices, oauth_flow, oauth_web, runtime, widgets
 from bot.auth import auth
 from bot.config import config
 from bot.handlers import build_root_router, sandbox_ui
@@ -38,7 +41,33 @@ async def _on_timeout(bot: Bot, job: Job) -> None:
             f"⏱ The task *{job.label}* exceeded the time limit ({config.turn_timeout_seconds // 60} min) and was stopped."
         )
     except Exception as e:  # noqa: BLE001
-        logger.error("Could not notify %s about timeout: %s", job.user_id, e)
+        logger.error("Could not notify %s about timeout: %s", job.user_id, content_log.error(e))
+
+
+TOLD_SECONDS = 60.0
+_told: dict[tuple[str, int | None], float] = {}  # (user, topic) -> when a queue drained by a used-up budget was explained
+
+
+async def _may_start(bot: Bot, job: Job) -> bool:
+    """The limits were checked when the message came in; the turns before it in the queue may have used up
+    the money since. Only the money counts here: the message itself is already one of the user's actions.
+    Everything else that waited is dropped right after the first one, so the user is told once."""
+    quota = await limits.out_of_money(job.user_id)
+    if quota is None:
+        return True
+    if quota.total_reached:
+        notices.watch_day_budget(bot)
+    key, now = (job.user_id, job.thread_id), time.monotonic()
+    if now - _told.get(key, float("-inf")) < TOLD_SECONDS:
+        return False
+    _told[key] = now
+    try:
+        text, markup = await notices.limit_message(job.user_id, quota)
+        await ChatSender(bot, int(job.user_id), job.thread_id).send_text(text, markdown=False, reply_markup=markup)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Could not tell %s about a used-up budget: %s", job.user_id, content_log.error(e))
+        _told.pop(key, None)  # the next dropped job tries again
+    return False
 
 
 async def register_commands(bot: Bot) -> None:
@@ -47,7 +76,14 @@ async def register_commands(bot: Bot) -> None:
     try:
         await bot.set_my_commands(bot_commands())
     except Exception as e:  # noqa: BLE001
-        logger.warning("Could not register the command menu: %s", e)
+        logger.warning("Could not register the command menu: %s", content_log.error(e))
+
+
+def warn_unpriced_models() -> None:
+    """A model without a price costs $0 in the statistics, so the spending limits would never see it."""
+    names = models.unpriced_models()
+    if names:
+        logger.warning("No price known for %s: the budgets do not count them (see the price tables in models.py)", ", ".join(names))
 
 
 async def on_startup(bot: Bot) -> None:
@@ -55,6 +91,7 @@ async def on_startup(bot: Bot) -> None:
     configure_ffmpeg()
     ensure_temp_dirs()
     runtime.queue.on_timeout = lambda job: _on_timeout(bot, job)
+    runtime.queue.may_start = lambda job: _may_start(bot, job)
     runtime.background_tasks.append(asyncio.create_task(reminders_loop(bot, runtime.queue), name="reminders-loop"))
     # The admin's MCP servers (MCP_SERVERS_FILE) get their tool cache refreshed once, off the startup path.
     runtime.background_tasks.append(asyncio.create_task(refresh_admin_servers(), name="mcp-admin-refresh"))
@@ -63,6 +100,7 @@ async def on_startup(bot: Bot) -> None:
     broadcast.kick(bot)  # notifications a restart interrupted
     await start_sandbox_sessions(bot)
     await register_commands(bot)
+    warn_unpriced_models()
     # Does the Bot API server know sendWidget (10.4)? Without it the widget tools are not offered.
     await widgets.probe(bot)
     me = await bot.me()
@@ -116,12 +154,23 @@ def create_dispatcher() -> Dispatcher:
     return dp
 
 
+def _loop_error(loop: asyncio.AbstractEventLoop, context: dict) -> None:
+    """asyncio's report of an error nobody awaited; its own text shows the task with the exception's message."""
+    task = context.get("task") or context.get("future")
+    name = task.get_name() if isinstance(task, asyncio.Task) else type(task).__name__ if task is not None else "-"
+    e = context.get("exception")
+    logger.error("%s (%s)%s", context.get("message") or "Unhandled error in the event loop", name,
+                 f"\n{content_log.trace(e)}" if e is not None else "")
+
+
 async def run() -> None:
     # Blocking work (Docker waits, HTTP SDKs, ffmpeg) runs in asyncio.to_thread; the default
     # pool is tiny on small hosts, so size it explicitly to keep turns from starving each other.
     from concurrent.futures import ThreadPoolExecutor
 
-    asyncio.get_running_loop().set_default_executor(
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(_loop_error)
+    loop.set_default_executor(
         ThreadPoolExecutor(max_workers=config.thread_pool_size, thread_name_prefix="bot-worker")
     )
     bot = create_bot()

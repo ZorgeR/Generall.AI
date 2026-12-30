@@ -81,8 +81,9 @@ def test_materialize_with_a_base_reads_only_regular_files_inside_it(tmp_path):
     assert all("theirs" not in base64.standard_b64decode(b["source"]["data"]).decode("latin-1")
                for b in out if b["type"] in ("image", "document"))
 
-    # without a base the path is read as given (callers that resolved it already)
-    assert content.materialize([content.document_ref(base / "documents" / "linked.pdf")])[0]["type"] == "document"
+    # without a base the path is read as given (callers that resolved it already), but not through a link
+    assert content.materialize([content.document_ref(outside / "theirs.pdf")])[0]["type"] == "document"
+    assert "not found" in content.materialize([content.document_ref(base / "documents" / "linked.pdf")])[0]["text"]
 
 
 def test_materialize_refuses_non_pdf_documents_and_huge_images(tmp_path, monkeypatch):

@@ -2,6 +2,12 @@ version: '3.8'
 
 name: generall-ai-stack
 
+x-logging: &logging # Docker keeps a container's log forever by default: at most 5 x 20 MB, the oldest part goes first
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   telegram-bot-api: # to allow download and upload big files to bot
     image: aiogram/telegram-bot-api:latest
@@ -14,6 +20,7 @@ services:
     ports:
       - "127.0.0.1:8081:8081"
     restart: always
+    logging: *logging
 
   bot:
     build: ./app
@@ -34,6 +41,7 @@ services:
       - telegram-bot-api # if telegram-bot-api used
     env_file:
       - .env
+    logging: *logging
 
   cloudflared: # Cloudflare Tunnel: https://<PUBLIC_BASE_URL host>/oauth/* -> the bot's sign-in callback on localhost:8090
     image: cloudflare/cloudflared:latest
@@ -43,6 +51,7 @@ services:
       - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
     network_mode: host # the bot uses host networking, so localhost:8090 is reachable from here
     restart: unless-stopped
+    logging: *logging
 
 volumes:
   telegram-bot-api-data:

@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING
 
+from bot import spend
+
 if TYPE_CHECKING:
     from bot.limits import Quota
 
@@ -44,6 +46,8 @@ class StatsReport:
     daily: list[dict] = field(default_factory=list)
     hourly: list[int] = field(default_factory=list)
     top_spenders: list[tuple[str, float]] = field(default_factory=list)
+    today_usd: float = 0.0  # all users since UTC midnight (the view of all users)
+    today_budget: float | None = None  # None = no limit for the day
 
     @property
     def total_users(self) -> int:
@@ -75,6 +79,8 @@ def collect(user_id: str | None = None, days: int = DAYS) -> StatsReport:
         daily=t.get_daily_series(days, user_id=uid),
         hourly=t.get_hourly_activity(days, user_id=uid),
         top_spenders=[] if uid else t.get_users_ranked_by_cost(days=days, limit=CHART_SPENDERS),
+        today_usd=0.0 if uid else t.get_spend_today() + spend.pending(),
+        today_budget=None if uid else spend.day_budget(),
     )
 
 
@@ -154,7 +160,7 @@ def sparkline(values: list[float]) -> str:
     return "".join(_SPARKS[0] if v <= 0 else _SPARKS[max(1, min(7, round(v / peak * 7)))] for v in values)
 
 
-def meter(used: int, limit: int, width: int = 10) -> str:
+def meter(used: float, limit: float, width: int = 10) -> str:
     filled = min(width, round(width * used / limit)) if limit > 0 else 0
     return "█" * filled + "░" * (width - filled)
 
@@ -317,6 +323,8 @@ def render_main(r: StatsReport, names: dict[str, str] | None = None) -> str:
         "📊 *Usage · all users*",
         f"{fmt_int(r.total_users)} users · {fmt_int(r.current['active_users'])} active in {r.days} days"
         f" · {fmt_int(r.active_today)} today",
+        f"💵 Today {spend.usd(r.today_usd)} of {spend.usd(r.today_budget)}{' · ⛔ used up' if r.today_usd >= r.today_budget else ''}"
+        if r.today_budget else f"💵 Today {spend.usd(r.today_usd)} · no limit for the day",
     ]
     return _join([
         header, _period_section(r), _activity_section(r), _messages_section(r), _tools_section(r),
@@ -336,7 +344,7 @@ def render_user(r: StatsReport, display_name: str, *, blocked: bool, quota: Quot
     else:
         note = " (default)" if quota.is_default else ""
         if quota.used >= quota.limit:
-            note += " · using the bonus" if quota.allowed else " · ⛔ limit reached"
+            note += " · using the bonus" if quota.actions_left else " · ⛔ limit reached"
         header.append(f"Quota `{meter(quota.used, quota.limit)}` {fmt_int(quota.used)}/{fmt_int(quota.limit)}{note}")
     extras = []
     if quota.bonus_left:
@@ -345,6 +353,12 @@ def render_user(r: StatsReport, display_name: str, *, blocked: bool, quota: Quot
         extras.append(f"🎟 Limit resets {fmt_int(quota.resets)}")
     if extras:
         header.append(" · ".join(extras))
+    if quota.budget_usd is None:
+        header.append(f"Budget: ♾ unlimited · {spend.usd(quota.spent_usd)} spent")
+    else:
+        note = " (default)" if quota.budget_is_default else ""
+        note += " · ⛔ used up" if quota.budget_reached else ""
+        header.append(f"Budget `{meter(quota.spent_usd, quota.budget_usd)}` {spend.usd(quota.spent_usd)}/{spend.usd(quota.budget_usd)}{note}")
     return _join([
         header, _period_section(r), _activity_section(r), _messages_section(r), _tools_section(r),
         _tokens_section(r), _all_time_section(r),

@@ -1,7 +1,7 @@
 """Buttons that act on a finished turn (``turn_*`` callbacks, see ``bot/turn_actions.py``).
 
 ``router`` (ui: auth only) handles actions that do not run the agent: 🔊 Listen
-reads the stored answer aloud, 📄 Reasoning sends the stored reasoning file.
+reads the stored answer aloud (paid: only while the budgets allow it), 📄 Reasoning sends the stored reasoning file.
 ``turn_router`` (chat: auth + action limit, so its handlers get ``limit``) handles
 the ones that start a new turn: 🔁 Retry runs the stored prompt again (a scheduled
 task's with its quiet marker: "nothing new" ends as ``QUIET_NOTICE``), ▶️ Continue
@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import nullcontext
 from functools import partial
 
 from aiogram import Bot, F, Router
 from aiogram.types import CallbackQuery, Message
 
-from bot import inbox, media, turn_actions
+from bot import inbox, limits, media, notices, spend, turn_actions
 from bot.agent_runner import run_turn
 from bot.handlers import messages as chat_messages  # the chat queue and its busy notice
 from bot.queue import Job, JobContext
@@ -97,10 +98,22 @@ async def on_listen(callback: CallbackQuery, bot: Bot, user_id: str) -> None:
     _listening.add(key)
     sender = ChatSender(bot, message.chat.id, _thread_id(message, record))
     try:
-        await _answer(callback, PREPARING_AUDIO_TEXT)
-        from voice import VoiceManager
+        # No turn starts and no action is counted, but each press is paid for: only the money must be left.
+        if (quota := await limits.out_of_money(user_id)) is not None:
+            await _answer(callback, limits.limit_reached_text(quota, await notices.zone_of(user_id)), alert=True)
+            return
+        try:
+            hold = spend.hold(user_id, "send_voice_message", {"text": record.response})
+        except spend.BudgetError as e:
+            whose = "the bot's budget for today" if e.total else "your budget"
+            await _answer(callback, f"⚠️ Reading this aloud costs about {spend.usd(e.cost)}, and {spend.usd(e.left)} of {whose} is left.",
+                          alert=True)
+            return
+        with hold or nullcontext():
+            await _answer(callback, PREPARING_AUDIO_TEXT)
+            from voice import VoiceManager
 
-        audio = await media.synthesize_speech(record.response, VoiceManager().get_user_voice(user_id))
+            audio = await media.synthesize_speech(record.response, VoiceManager().get_user_voice(user_id), user_id=user_id)
         if not audio:
             raise RuntimeError("no audio returned")
         await sender.send_voice(audio)

@@ -31,12 +31,14 @@ Tool results are capped at ``max_tool_result_chars`` when the tool returns
 (``cap_text`` in the agent loop), before the model sees them.
 
 Files: ``data/<uid>/transcripts/[topic_<thread>_]transcript.json`` written
-atomically (tmp + rename). Per-user turns never overlap (per-user queue), so no
-lock is needed here.
+atomically (``safe_files``). Per-user turns never overlap (per-user queue), so no
+lock is needed here. A file that is not a transcript any more is copied to
+``<name>.broken`` before the next turn writes a fresh one over it.
 """
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import logging
@@ -45,7 +47,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Awaitable, Callable
 
+import content_log
+import safe_files
 from agents.content import estimate_block_tokens, is_media_block
+from agents.paths import MAX_TEXT_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -500,7 +505,7 @@ async def prune(
             try:
                 summary = await summarize(old)
             except Exception as e:  # noqa: BLE001 - keep the transcript rather than lose it
-                logger.error("Transcript summarization failed, keeping full history: %s", e)
+                logger.error("Transcript summarization failed, keeping full history: %s", content_log.error(e))
                 break
             messages[:] = [summary_message(summary)] + rest
             stats["summarized"] += len(old)
@@ -521,32 +526,41 @@ class TranscriptStore:
         return self.base_dir / str(user_id) / "transcripts" / name
 
     def exists(self, user_id: str, thread_id: int | None) -> bool:
-        return self.path(user_id, thread_id).exists()
+        return safe_files.is_file(self.path(user_id, thread_id))
 
     def load(self, user_id: str, thread_id: int | None) -> Transcript:
+        """The stored transcript, or an empty one. A read error (disk, too many open files) is
+        raised: carrying on would replace the whole history with this turn."""
         path = self.path(user_id, thread_id)
-        if not path.exists():
-            return Transcript(user_id=str(user_id), thread_id=thread_id)
+        fresh = Transcript(user_id=str(user_id), thread_id=thread_id)
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            raw = safe_files.read_bytes(path, limit=MAX_TEXT_BYTES)
+        except (FileNotFoundError, safe_files.UnsafePath):
+            return fresh
+        except OSError as e:
+            if e.errno != errno.EFBIG:
+                raise
+            logger.error("Transcript %s is over %d MB, not one the bot wrote; starting a fresh one", path, MAX_TEXT_BYTES >> 20)
+            return fresh
+        try:
+            data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError("not an object")
             return Transcript.from_json(data, str(user_id), thread_id)
         except Exception as e:  # noqa: BLE001 - a corrupt file must not lock the user out
-            logger.error("Unreadable transcript %s (%s); starting a fresh one", path, e)
-            return Transcript(user_id=str(user_id), thread_id=thread_id)
+            aside = path.with_name(path.name + ".broken")
+            logger.error("Unreadable transcript %s (%s); starting a fresh one, the old file is kept as %s",
+                         path, content_log.error(e), aside.name)
+            safe_files.write_bytes(aside, raw)
+            return fresh
 
     def save(self, transcript: Transcript) -> None:
         path = self.path(transcript.user_id, transcript.thread_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        safe_files.ensure_dir(path.parent)
         now = datetime.now(timezone.utc).isoformat()
         transcript.created = transcript.created or now
         transcript.updated = now
-        tmp = path.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(transcript.to_json(), f, ensure_ascii=False, indent=1)
-        tmp.replace(path)
+        safe_files.write_json(path, transcript.to_json(), indent=1)
 
     def seed_from_dialog_history(self, user_id: str, thread_id: int | None, dialog_history: list[dict]) -> Transcript:
         """First transcript for a user: start it from the legacy question/answer pairs."""

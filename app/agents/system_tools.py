@@ -3,6 +3,8 @@ import logging
 import json
 from typing import Dict, Any, List, Optional
 
+import content_log
+
 # Set up logging
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -249,7 +251,7 @@ class SystemTools:
         Returns:
             Installation output
         """
-        logger.info(f"Installing package {package_name} for user {self.user_id}")
+        logger.info(f"Installing package {content_log.show(package_name)} for user {self.user_id}")
         
         # This will be replaced by the secure wrapper
         script = f"""#!/bin/bash
@@ -350,7 +352,7 @@ fi
         Returns:
             Service management output
         """
-        logger.info(f"Managing service {service_name} ({action}) for user {self.user_id}")
+        logger.info(f"Managing service {content_log.show(service_name)} ({action}) for user {self.user_id}")
         
         script_content = f"""#!/bin/bash
 echo "Service Management: {service_name} ({action})"
@@ -381,7 +383,7 @@ fi
         Returns:
             Process monitoring output
         """
-        logger.info(f"Monitoring process {process_name} for user {self.user_id}")
+        logger.info(f"Monitoring process {content_log.show(process_name)} for user {self.user_id}")
         
         script_content = """#!/bin/bash
 echo "Process Monitoring:"
@@ -417,7 +419,7 @@ fi
         Returns:
             Network diagnostics output
         """
-        logger.info(f"Running network diagnostics ({diagnostic_type}) for target {target} for user {self.user_id}")
+        logger.info(f"Running network diagnostics ({diagnostic_type}) for target {content_log.show(target)} for user {self.user_id}")
         
         script_content = """#!/bin/bash
 echo "Network Diagnostics:"
@@ -515,7 +517,7 @@ echo "... (showing only first 20 system packages)"
         Returns:
             Removal result
         """
-        logger.info(f"Removing package {package_name} from user {self.user_id}'s list")
+        logger.info(f"Removing package {content_log.show(package_name)} from user {self.user_id}'s list")
         
         script_content = f"""#!/bin/bash
 echo "Removing package from installed list: {package_name}"
@@ -552,7 +554,7 @@ echo "Package {package_name} removed from installed packages list."
         Returns:
             Installation output
         """
-        logger.info(f"Installing Python package {package_name} for user {self.user_id}")
+        logger.info(f"Installing Python package {content_log.show(package_name)} for user {self.user_id}")
         # Replaced by the secure wrapper
         return f"Python package {package_name} installation requested"
 
@@ -577,7 +579,7 @@ echo "Package {package_name} removed from installed packages list."
         Returns:
             Removal result
         """
-        logger.info(f"Removing Python package {package_name} from user {self.user_id}'s list")
+        logger.info(f"Removing Python package {content_log.show(package_name)} from user {self.user_id}'s list")
         # Replaced by the secure wrapper
         return f"Python package {package_name} removal requested"
 

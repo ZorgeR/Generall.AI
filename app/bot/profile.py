@@ -18,7 +18,7 @@ were written (``[YYYY-MM-DD] ``), which is how the cap rotates: when the file wo
 ``MAX_BYTES`` the oldest Notes go first, About and Preferences are never dropped.
 
 All methods are synchronous file I/O (callers use ``asyncio.to_thread``), serialized per user with a
-``threading.Lock`` and written atomically (a fresh tmp file + ``os.replace``). A missing or corrupt
+``threading.Lock`` and written atomically (``safe_files``). A missing or corrupt
 file is never an error: the store starts fresh and logs. The sandbox can write ``data/<uid>``, so a
 ``profile.md`` that is a symbolic link (or not a regular file) reads as absent and is never followed
 (``read_regular_text``); the next write replaces the link itself. ``fingerprint(text)`` names a
@@ -29,20 +29,20 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import re
-import stat
-import tempfile
 import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
+
+import safe_files
 
 logger = logging.getLogger(__name__)
 
 FIXED_SECTIONS = ("About", "Preferences", "Notes")
 NOTES = "Notes"
 MAX_BYTES = 8 * 1024  # the whole file, UTF-8
+MAX_FILE_BYTES = 1 << 20  # a file the bot wrote is far smaller; a larger one is not read
 MAX_ENTRY_CHARS = 600  # one entry; longer text is cut (the agent is told to keep entries short)
 
 _HEADING_RE = re.compile(r"^##\s+(.+?)\s*#*\s*$")
@@ -167,29 +167,19 @@ def _find(entries: list[str], needle) -> int | None:
     return matches[0] if len(matches) == 1 else None
 
 
-def read_regular_text(path: Path, *, max_bytes: int | None = None) -> str:
+def read_regular_text(path: Path, *, max_bytes: int = MAX_FILE_BYTES) -> str:
     """The UTF-8 text of ``path``; "" when there is no such file.
 
     ``data/<uid>`` is the sandbox's workspace, so the file may have been replaced by a symbolic
     link (to another user's profile, to ``/proc/self/environ``) or a FIFO: the last component is
-    never followed (``O_NOFOLLOW``) and anything but a regular file raises ``OSError``, so the
+    never followed and anything but a regular file raises ``OSError`` (``safe_files``), so the
     host never reads what the link points to. Bad UTF-8 raises ``UnicodeDecodeError``, a file over
-    ``max_bytes`` (when given) ``OSError``.
+    ``max_bytes`` ``OSError``.
     """
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    if not nofollow and path.is_symlink():  # no O_NOFOLLOW on this platform
-        raise OSError(f"{path} is a symbolic link")
     try:
-        fd = os.open(path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
+        return safe_files.read_bytes(path, max_bytes).decode("utf-8")
     except FileNotFoundError:
         return ""
-    with os.fdopen(fd, "rb") as f:
-        info = os.fstat(f.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError(f"{path} is not a regular file")
-        if max_bytes is not None and info.st_size > max_bytes:
-            raise OSError(f"{path} is over {max_bytes} bytes")
-        return f.read().decode("utf-8")
 
 
 class ProfileStore:
@@ -297,23 +287,12 @@ class ProfileStore:
         path = self.path(user_id)
         if not text:
             try:
-                path.unlink(missing_ok=True)
+                safe_files.unlink(path, root=self.base_dir)
             except OSError as e:
                 logger.error("Could not delete profile %s: %s", path, e)
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # A fresh tmp file (O_EXCL): a fixed name could be a link the sandbox planted, and writing
-        # through it would overwrite whatever it points to. os.replace then swaps the name itself.
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".profile.", suffix=".tmp")
-        try:
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o644)  # mkstemp makes it 0600; keep it readable in the workspace as before
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(text)
-            os.replace(tmp, path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        safe_files.ensure_dir(path.parent, root=self.base_dir)
+        safe_files.write_text(path, text, root=self.base_dir)
 
 
 profile_store = ProfileStore()

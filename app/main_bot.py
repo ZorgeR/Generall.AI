@@ -2,7 +2,7 @@
 
 Run from the ``app/`` directory: ``python main_bot.py``. Startup order matters:
 
-1. ``.env`` is loaded and configuration validated.
+1. ``.env`` is loaded and configuration validated; ``data/`` stops following links (``data_guard``).
 2. The secure-container system is initialised; this monkey-patches the tool
    classes so sandboxed tools run in Docker.
 3. ``agents.main`` is imported only afterwards, so every agent sees the
@@ -17,9 +17,12 @@ import sys
 
 from dotenv import load_dotenv
 
+import content_log
+import data_guard
+
 load_dotenv()
 
-logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
+content_log.setup()
 logger = logging.getLogger(__name__)
 
 
@@ -31,6 +34,9 @@ def main() -> None:
         for p in problems:
             logger.error(p)
         sys.exit(1)
+
+    content_log.warn_if_enabled()
+    data_guard.protect()  # before anything reads or writes data/
 
     from secure_container.main import cleanup_containers, initialize_secure_containers
 

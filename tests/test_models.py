@@ -184,3 +184,30 @@ def test_video_tools_follow_the_agent_platform_credentials(clean_models, monkeyp
     monkeypatch.delenv("GOOGLE_VERTEX_CREDENTIALS")
     monkeypatch.setenv("VIDEO_TOOLS", "on")
     assert importlib.reload(m).VIDEO_TOOLS_ENABLED is True  # forced on, whatever answers
+
+
+def test_every_default_model_has_a_price(monkeypatch):
+    """The dollar budgets (bot/spend.py) see an unpriced model as free, so the defaults must all be priced."""
+    monkeypatch.setattr(models, "VIDEO_TOOLS_ENABLED", True)
+    assert models.unpriced_models() == []
+    monkeypatch.setattr(models, "ANTHROPIC_MODEL", "claude-next")
+    assert models.unpriced_models() == ["claude-next"]
+
+
+@pytest.mark.parametrize("tool, args, usd", [
+    ("generate_image", {}, 0.20), ("generate_image", {"variants": "3"}, 0.60), ("generate_image", {"variants": 99}, 0.80),
+    ("generate_story_images", {}, 0.40), ("generate_animation", {}, 0.20), ("edit_animation", {"reverse": True}, 0),
+    ("split_image_layers", {"elements": list("abcde"), "size": "4K"}, 0.678), ("split_image_layers", {"layers": 4}, 0.20),
+    ("cut_out_objects", {"objects": ["a cat"], "size": "1K"}, 0.034), ("deep_research", {}, 0.10),
+    ("read_file", {"path": "a"}, 0), ("no_such_tool", None, 0),
+])
+def test_money_set_aside_for_a_call(tool, args, usd):
+    assert models.estimate_tool_cost(tool, args) == pytest.approx(usd)
+
+
+def test_a_video_sets_aside_its_whole_length(monkeypatch):
+    monkeypatch.setattr(models, "VEO_MODEL", "veo-3.1-generate-001")
+    assert models.estimate_tool_cost("video_generator") == pytest.approx(3.2)
+    assert models.estimate_tool_cost("video_extension_generator") == pytest.approx(2.8)
+    monkeypatch.setattr(models, "VEO_MODEL", "veo-next")
+    assert models.estimate_tool_cost("video_generator") == pytest.approx(3.2)  # unknown: the dearest known one

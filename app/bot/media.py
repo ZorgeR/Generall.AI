@@ -2,11 +2,19 @@
 
 Everything that blocks (pydub, ffmpeg, OpenAI sync client, pandas) is run in
 a worker thread so one user's media never stalls the event loop.
+
+A file of the user's workspace is only opened through ``safe_files`` (the sandbox can put a link in
+its place). ffmpeg and ffprobe insist on a path: they get the bot's own copies in ``temp_audio/``, and
+open them as real media containers only (``ONLY_MEDIA``).
+
+Paid calls made here are no part of a turn's usage: with a ``user_id`` each leaves a usage row of its
+own (``bot.spend.record``), which is what the dollar budgets count.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import io
 import json
 import logging
@@ -18,13 +26,18 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
+import content_log
+import safe_files
+from bot import spend
 from bot.clients import anthropic_client, openai_client, whisper_client
 from models import (
     ANTHROPIC_MODEL,
     OPENAI_MODEL,
     TTS_MODEL,
+    TTS_USD_PER_1K_CHARS,
     VIDEO_FRAMES_MODEL,
     WHISPER_MODEL,
+    WHISPER_USD_PER_MINUTE,
     anthropic_request_options,
     anthropic_text,
     estimate_cost,
@@ -57,6 +70,15 @@ PDF_MAX_PAGES = 100
 # anything else (BMP, HEIC, TIFF ...) is re-encoded as JPEG before it is sent.
 VISION_MEDIA_TYPES = {"JPEG": "image/jpeg", "PNG": "image/png", "GIF": "image/gif", "WEBP": "image/webp"}
 _JPEG_QUALITIES = (90, 80, 70, 60, 50)
+
+
+# What ffmpeg and ffprobe may take an upload for. They go by content, not by name: a playlist, a
+# manifest or a concat script named .mp4 would make them open every file or address it lists.
+# pydub's ``from_file`` cannot pass these (its ``parameters`` go after the output, and it probes the
+# file first), so it only ever gets audio that ffmpeg has written here.
+MEDIA_FORMATS = "mov,matroska,avi,mpegts,mpeg,flv,asf,ogg,mp3,wav,aac,flac,amr"
+ONLY_MEDIA = ("-protocol_whitelist", "file,pipe", "-format_whitelist", MEDIA_FORMATS)  # goes before -i
+CONVERT_TIMEOUT = 900  # seconds for one audio conversion (a long video)
 
 
 def describe_type_for(extension: str) -> str:
@@ -92,26 +114,36 @@ def configure_ffmpeg() -> None:
 
 def ensure_temp_dirs() -> None:
     for d in (TEMP_AUDIO, TEMP_PHOTOS, TEMP_DOCS):
-        os.makedirs(d, exist_ok=True)
+        os.makedirs(d, exist_ok=True)  # trusted path: the bot's own temp folders
 
 
 def remove_files(paths) -> None:
     for p in paths:
         try:
-            if p and os.path.exists(p):
-                os.remove(p)
+            if p:
+                safe_files.unlink(p)
         except Exception as e:  # noqa: BLE001
             logger.warning("Could not remove %s: %s", p, e)
 
 
+def _ffmpeg(program: str, *args: str, timeout: float) -> str:
+    """Run ffmpeg or ffprobe and return its output; ``RuntimeError`` with its last words when it fails."""
+    done = subprocess.run(
+        [program, "-v", "error", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=timeout,
+    )
+    if done.returncode != 0:
+        raise RuntimeError((done.stderr.strip().splitlines() or [f"{program} failed"])[-1])
+    return done.stdout
+
+
 async def convert_audio(source: str, target: str, source_format: str, target_format: str = "mp3") -> None:
+    """The audio of ``source`` as ``target``. Both files are in ``temp_audio/``, never in a workspace."""
     from pydub import AudioSegment
 
-    def _convert() -> None:
-        audio = AudioSegment.from_file(source, format=source_format)
-        audio.export(target, format=target_format)
-
-    await asyncio.to_thread(_convert)
+    await asyncio.to_thread(
+        _ffmpeg, AudioSegment.converter, "-y", *ONLY_MEDIA, "-f", source_format, "-i", source, "-vn", "-f", target_format, target,
+        timeout=CONVERT_TIMEOUT,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +153,7 @@ def encode_image(image_path: str) -> str:
     image_bytes = b""
     max_res = config.max_image_resolution_vision
     try:
-        with Image.open(image_path) as img:
+        with safe_files.open_read(image_path) as f, Image.open(f) as img:
             needs_resizing = max(img.size) > max_res
             is_jpeg = (img.format or "").upper() in ("JPEG", "JPG")
             if needs_resizing or not is_jpeg:
@@ -134,10 +166,9 @@ def encode_image(image_path: str) -> str:
                 img.save(buffer, format="JPEG", quality=85)
                 image_bytes = buffer.getvalue()
     except Exception as e:  # noqa: BLE001
-        logger.warning("Error compressing image: %s. Falling back to original size.", e)
+        logger.warning("Error compressing image: %s. Falling back to original size.", content_log.error(e))
     if not image_bytes:
-        with open(image_path, "rb") as f:
-            image_bytes = f.read()
+        image_bytes = safe_files.read_bytes(image_path)
     return base64.b64encode(image_bytes).decode("utf-8")
 
 
@@ -147,7 +178,8 @@ def prepare_downloaded_image_for_vision(source_path: str, target_path: str) -> N
     is never downscaled: the agent edits and re-sends it later. ``save_vision_copy`` makes the
     smaller copy the model looks at."""
     if is_jpeg_image(source_path):
-        shutil.copy(source_path, target_path)
+        with safe_files.open_read(source_path) as src, safe_files.open_write(target_path) as dst:
+            shutil.copyfileobj(src, dst)
         return
     save_image_as_jpeg(source_path, target_path, quality=90)
 
@@ -185,10 +217,9 @@ def save_vision_copy(source_path: str, target_path: str, max_px: int | None = No
     ``MAX_IMAGE_RESOLUTION_VISION``) on the long side and under the API's size limit. Returns
     the copy's (width, height). Blocking: run in a worker thread."""
     max_px = max_px or config.max_image_resolution_vision
-    with Image.open(source_path) as img:
+    with safe_files.open_read(source_path) as f, Image.open(f) as img:
         data, size = _fit_jpeg(img, max_px, _max_vision_bytes())
-    with open(target_path, "wb") as f:
-        f.write(data)
+    safe_files.write_bytes(target_path, data)
     return size
 
 
@@ -201,16 +232,16 @@ def image_for_vision(source_path: str, max_px: int | None = None) -> tuple[bytes
     """
     max_px = max_px or config.max_image_resolution_vision
     max_bytes = _max_vision_bytes()
-    with Image.open(source_path) as img:
+    with safe_files.open_read(source_path) as f, Image.open(f) as img:
         original = ImageOps.exif_transpose(img).size
         media_type = VISION_MEDIA_TYPES.get((img.format or "").upper())
-        size = os.path.getsize(source_path)
+        size = os.fstat(f.fileno()).st_size
         # A camera JPEG kept byte for byte may carry an EXIF orientation: pass it through only
         # when it is already upright, otherwise re-encode so the model sees it the right way up.
         upright = _exif_orientation(img) in (None, 1)
         if media_type and upright and max(original) <= max_px and size <= max_bytes and getattr(img, "n_frames", 1) == 1:
-            with open(source_path, "rb") as f:
-                return f.read(), media_type, original, original
+            f.seek(0)
+            return f.read(), media_type, original, original
         data, sent = _fit_jpeg(img, max_px, max_bytes)
     return data, "image/jpeg", original, sent
 
@@ -222,7 +253,17 @@ def _exif_orientation(img) -> int | None:
         return None
 
 
-async def describe_image_anthropic(question: str, image_path: str) -> str:
+async def _record_anthropic_usage(user_id: str | None, message) -> None:
+    """One usage_events row for a Claude call made outside an agent turn."""
+    usage = getattr(message, "usage", None)
+    if not user_id or usage is None:
+        return
+    input_tokens, output_tokens = (int(getattr(usage, name, 0) or 0) for name in ("input_tokens", "output_tokens"))
+    cost = estimate_cost(ANTHROPIC_MODEL, input_tokens, output_tokens) or 0.0
+    await asyncio.to_thread(spend.record, user_id, ANTHROPIC_MODEL, cost, input_tokens=input_tokens, output_tokens=output_tokens)
+
+
+async def describe_image_anthropic(question: str, image_path: str, user_id: str | None = None) -> str:
     base64_image = await asyncio.to_thread(encode_image, image_path)
     message = await anthropic_client().messages.create(
         model=ANTHROPIC_MODEL,
@@ -236,6 +277,7 @@ async def describe_image_anthropic(question: str, image_path: str) -> str:
             ],
         }],
     )
+    await _record_anthropic_usage(user_id, message)
     return anthropic_text(message)
 
 
@@ -265,28 +307,31 @@ def _record_openai_usage(user_id: str | None, model: str, response) -> None:
         logger.warning("Could not record token usage for %s: %s", user_id, e)
 
 
+def _ask_openai(user_id: str | None, model: str, content: list[dict]) -> str | None:
+    """One question to an OpenAI model. Blocking; its cost is counted in the same worker thread, which
+    runs to its end (and is billed) also when nobody waits for the answer any more."""
+    response = openai_client().chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": content}],
+        # no max_completion_tokens: it would cap hidden reasoning + answer together
+        **openai_reasoning_options(model),
+    )
+    _record_openai_usage(user_id, model, response)
+    return response.choices[0].message.content
+
+
 async def describe_image_openai(question: str, image_path: str, user_id: str | None = None) -> str:
     base64_image = await asyncio.to_thread(encode_image, image_path)
-    response = await asyncio.to_thread(
-        openai_client().chat.completions.create,
-        model=OPENAI_MODEL,
-        **openai_reasoning_options(OPENAI_MODEL),
-        messages=[{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": question},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}},
-            ],
-        }],
-    )
-    _record_openai_usage(user_id, OPENAI_MODEL, response)
-    return response.choices[0].message.content
+    return await asyncio.to_thread(_ask_openai, user_id, OPENAI_MODEL, [
+        {"type": "text", "text": question},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}},
+    ])
 
 
 # ---------------------------------------------------------------------------
 # documents
 # ---------------------------------------------------------------------------
-async def _ask_anthropic(system: str, text: str, max_tokens: int = 8192) -> str:
+async def _ask_anthropic(system: str, text: str, max_tokens: int = 8192, user_id: str | None = None) -> str:
     message = await anthropic_client().messages.create(
         model=ANTHROPIC_MODEL,
         messages=[{"role": "user", "content": [{"type": "text", "text": text}]}],
@@ -294,15 +339,18 @@ async def _ask_anthropic(system: str, text: str, max_tokens: int = 8192) -> str:
         max_tokens=max_tokens,
         **anthropic_request_options(thinking=False),
     )
+    await _record_anthropic_usage(user_id, message)
     return anthropic_text(message)
 
 
-async def describe_document_anthropic(question: str, file_path: str, document_type: str, mime_type: str) -> str:
+async def describe_document_anthropic(
+    question: str, file_path: str, document_type: str, mime_type: str, user_id: str | None = None,
+) -> str:
     try:
-        with open(file_path, "rb") as f:
-            document_b64 = base64.b64encode(f.read()).decode("utf-8")
+        data = await asyncio.to_thread(safe_files.read_bytes, file_path)
     except FileNotFoundError:
         return "Error: Document file not found"
+    document_b64 = base64.b64encode(data).decode("utf-8")
     message = await anthropic_client().messages.create(
         model=ANTHROPIC_MODEL,
         messages=[{
@@ -316,36 +364,53 @@ async def describe_document_anthropic(question: str, file_path: str, document_ty
         max_tokens=16000,  # adaptive thinking counts against this; still under the non-streaming limit
         **anthropic_request_options(thinking=False),
     )
+    await _record_anthropic_usage(user_id, message)
     return anthropic_text(message)
 
 
-async def process_large_text(content: str, question: str, content_type: str) -> str:
+async def process_large_text(content: str, question: str, content_type: str, user_id: str | None = None) -> str:
     chunk_size = 50_000
     chunks = [content[i:i + chunk_size] for i in range(0, len(content), chunk_size)]
     summaries = []
+    used_up = None
     for i, chunk in enumerate(chunks):
+        if i and user_id and (used_up := await spend.exhausted(user_id)):
+            break  # each part is a paid call, and nothing else asks before the turn has started
         summaries.append(await _ask_anthropic(
             "You are a very professional document analyst. Summarize this part of the document concisely.",
             f"Here is part {i + 1} of {len(chunks)} of a {content_type}:\n\n{chunk}\n\nSummarize this part of the document concisely.",
             max_tokens=1000,
+            user_id=user_id,
         ))
     combined = "\n\n".join(f"Part {i + 1} summary: {s}" for i, s in enumerate(summaries))
+    if used_up:
+        return f"Only {len(summaries)} of {len(chunks)} parts of this {content_type} were read, because {used_up}.\n\n{combined}"
     return await _ask_anthropic(
         "You are a very professional document analyst. Based on the provided summaries, answer the user's question thoroughly.",
         f"I have analyzed a large {content_type} in parts. Here are the summaries of each part:\n\n{combined}\n\nBased on these summaries, please answer the following question: {question}",
+        user_id=user_id,
     )
 
 
 def _read_text(path: str) -> str:
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read()
+        return safe_files.read_text(path)
     except UnicodeDecodeError:
-        with open(path, "r", encoding="latin-1") as f:
-            return f.read()
+        return safe_files.read_text(path, encoding="latin-1")
 
 
-async def describe_txt(question: str, path: str) -> str:
+def text_start(path: str, chars: int) -> str:
+    """The first ``chars`` characters of a text file that is too large to be read whole."""
+    with safe_files.open_read(path) as f:
+        data = f.read(4 * chars)
+    try:
+        text = codecs.getincrementaldecoder("utf-8")().decode(data)  # a character cut at the end is left out
+    except UnicodeDecodeError:
+        text = data.decode("latin-1")
+    return text[:chars]
+
+
+async def describe_txt(question: str, path: str, user_id: str | None = None) -> str:
     try:
         content = await asyncio.to_thread(_read_text, path)
     except FileNotFoundError:
@@ -353,14 +418,15 @@ async def describe_txt(question: str, path: str) -> str:
     except Exception as e:  # noqa: BLE001
         return f"Error reading TXT file: {e}"
     if len(content) > LARGE_TEXT_THRESHOLD:
-        return await process_large_text(content, question, "text document")
+        return await process_large_text(content, question, "text document", user_id=user_id)
     return await _ask_anthropic(
         "You are a very professional document analyze specialist. Analyze the given text document in a detailed way, to answer user's question.",
         f"Here is the content of a text document:\n\n<document>\n{content}\n</document>\n\n<user_question>\n{question}\n</user_question>",
+        user_id=user_id,
     )
 
 
-async def describe_json(question: str, path: str) -> str:
+async def describe_json(question: str, path: str, user_id: str | None = None) -> str:
     try:
         content = await asyncio.to_thread(_read_json, path)
     except FileNotFoundError:
@@ -370,20 +436,22 @@ async def describe_json(question: str, path: str) -> str:
     except Exception as e:  # noqa: BLE001
         return f"Error reading JSON file: {e}"
     if len(content) > LARGE_TEXT_THRESHOLD:
-        return await process_large_text(content, question, "JSON document")
+        return await process_large_text(content, question, "JSON document", user_id=user_id)
     return await _ask_anthropic(
         "You are a very professional data analyst specializing in JSON. Analyze the given JSON document in a detailed way, to answer user's question. Format your insights clearly.",
         f"Here is the content of a JSON document:\n\n<json_document>\n{content}\n</json_document>\n\n<user_question>\n{question}\n</user_question>",
+        user_id=user_id,
     )
 
 
 def _read_docx(path: str) -> str:
     import docx2txt
 
-    return docx2txt.process(path)
+    with safe_files.open_read(path) as f:
+        return docx2txt.process(f)
 
 
-async def describe_docx(question: str, path: str) -> str:
+async def describe_docx(question: str, path: str, user_id: str | None = None) -> str:
     try:
         content = await asyncio.to_thread(_read_docx, path)
     except ImportError:
@@ -393,10 +461,11 @@ async def describe_docx(question: str, path: str) -> str:
     except Exception as e:  # noqa: BLE001
         return f"Error reading DOCX file: {e}"
     if len(content) > LARGE_TEXT_THRESHOLD:
-        return await process_large_text(content, question, "Word document")
+        return await process_large_text(content, question, "Word document", user_id=user_id)
     return await _ask_anthropic(
         "You are a very professional document analyst specializing in Word documents. Analyze the given document in a detailed way, to answer user's question.",
         f"Here is the content of a Word document:\n\n{content}\n\n{question}",
+        user_id=user_id,
     )
 
 
@@ -404,14 +473,14 @@ def _read_xlsx(path: str) -> str:
     import pandas as pd
 
     content = ""
-    excel_file = pd.ExcelFile(path)
-    for sheet in excel_file.sheet_names:
-        df = pd.read_excel(path, sheet_name=sheet)
-        content += f"\n\nSheet: {sheet}\n" + df.to_string(index=True) + "\n"
+    with safe_files.open_read(path) as f, pd.ExcelFile(f) as excel_file:
+        for sheet in excel_file.sheet_names:
+            df = excel_file.parse(sheet_name=sheet)
+            content += f"\n\nSheet: {sheet}\n" + df.to_string(index=True) + "\n"
     return content
 
 
-async def describe_xlsx(question: str, path: str) -> str:
+async def describe_xlsx(question: str, path: str, user_id: str | None = None) -> str:
     try:
         content = await asyncio.to_thread(_read_xlsx, path)
     except ImportError:
@@ -421,10 +490,11 @@ async def describe_xlsx(question: str, path: str) -> str:
     except Exception as e:  # noqa: BLE001
         return f"Error reading XLSX file: {e}"
     if len(content) > LARGE_TEXT_THRESHOLD:
-        return await process_large_text(content, question, "Excel spreadsheet")
+        return await process_large_text(content, question, "Excel spreadsheet", user_id=user_id)
     return await _ask_anthropic(
         "You are a very professional data analyst specializing in Excel spreadsheets. Analyze the given spreadsheet in a detailed way, to answer user's question. Format numeric insights clearly.",
         f"Here is the content of an Excel spreadsheet:\n\n{content}\n\n{question}",
+        user_id=user_id,
     )
 
 
@@ -438,11 +508,11 @@ def _read_json(path: str) -> str:
 def _read_pdf_text(path: str) -> str:
     from pypdf import PdfReader
 
-    reader = PdfReader(path)
     pages = []
-    for i, page in enumerate(reader.pages, 1):
-        text = (page.extract_text() or "").strip()
-        pages.append(f"--- page {i} ---\n{text}" if text else f"--- page {i} --- (no extractable text)")
+    with safe_files.open_read(path) as f:
+        for i, page in enumerate(PdfReader(f).pages, 1):
+            text = (page.extract_text() or "").strip()
+            pages.append(f"--- page {i} ---\n{text}" if text else f"--- page {i} --- (no extractable text)")
     return "\n\n".join(pages)
 
 
@@ -450,12 +520,13 @@ def pdf_page_count(path: str) -> int:
     """Number of pages (pypdf; raises when the file is not a readable PDF). Blocking."""
     from pypdf import PdfReader
 
-    return len(PdfReader(path).pages)
+    with safe_files.open_read(path) as f:
+        return len(PdfReader(f).pages)
 
 
 def pdf_fits_as_block(path: str, pages: int) -> bool:
     """True when the PDF may go to the model as a document block (size and page limits)."""
-    return os.path.getsize(path) <= PDF_MAX_BYTES and pages <= PDF_MAX_PAGES
+    return safe_files.stat(path).st_size <= PDF_MAX_BYTES and pages <= PDF_MAX_PAGES
 
 
 def extract_document_text(path: str) -> str:
@@ -477,35 +548,49 @@ def extract_document_text(path: str) -> str:
     raise ValueError(f"Unsupported document type {ext}")
 
 
-async def describe_document(question: str, file_path: str) -> str:
+async def describe_document(question: str, file_path: str, user_id: str | None = None) -> str:
     ext = os.path.splitext(file_path)[1].lower()
     if ext == ".pdf":
-        return await describe_document_anthropic(question, file_path, "document", "application/pdf")
+        return await describe_document_anthropic(question, file_path, "document", "application/pdf", user_id=user_id)
     if ext in TEXT_EXTENSIONS:
-        return await describe_txt(question, file_path)
+        return await describe_txt(question, file_path, user_id=user_id)
     if ext == ".json":
-        return await describe_json(question, file_path)
+        return await describe_json(question, file_path, user_id=user_id)
     if ext == ".docx":
-        return await describe_docx(question, file_path)
+        return await describe_docx(question, file_path, user_id=user_id)
     if ext in (".xlsx", ".xls"):
-        return await describe_xlsx(question, file_path)
+        return await describe_xlsx(question, file_path, user_id=user_id)
     return f"Error: Unsupported file type {ext}"
 
 
 # ---------------------------------------------------------------------------
 # audio / video
 # ---------------------------------------------------------------------------
-async def transcribe_audio(audio_file_path: str) -> str | None:
-    """Transcribe with Whisper; files over 24 MB are split into overlapping chunks."""
+def _media_seconds(path: str) -> float:
+    """The duration ffprobe reports (of a file in ``temp_audio/``)."""
+    return float(_ffmpeg(
+        "ffprobe", *ONLY_MEDIA, "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", "-i", path, timeout=30,
+    ))
+
+
+async def transcribe_audio(audio_file_path: str, user_id: str | None = None) -> str | None:
+    """Transcribe an MP3 in ``temp_audio/`` with Whisper; files over 24 MB are split into overlapping chunks."""
     max_size = 24 * 1024 * 1024
     file_size = os.path.getsize(audio_file_path)
 
     def _transcribe(path: str, prompt: str = "") -> str:
-        with open(path, "rb") as audio:
+        try:  # measured first: a stopped message has its file removed while Whisper still works, and bills
+            seconds = _media_seconds(path) if user_id else 0.0
+        except Exception:  # noqa: BLE001 - no ffprobe: from the size, as a mono MP3 of 64 kbit/s
+            seconds = os.path.getsize(path) / 8_000
+        with open(path, "rb") as audio:  # trusted path: temp_audio/
             kwargs = {"model": WHISPER_MODEL, "file": audio, "response_format": "text"}
             if prompt:
                 kwargs["prompt"] = prompt
-            return whisper_client().audio.transcriptions.create(**kwargs)
+            text = whisper_client().audio.transcriptions.create(**kwargs)
+        if user_id:
+            spend.record(user_id, WHISPER_MODEL, seconds / 60 * WHISPER_USD_PER_MINUTE)
+        return text
 
     if file_size <= max_size:
         text = await asyncio.to_thread(_transcribe, audio_file_path)
@@ -515,15 +600,15 @@ async def transcribe_audio(audio_file_path: str) -> str | None:
     from pydub import AudioSegment
 
     def _split() -> list[str]:
-        audio = AudioSegment.from_file(audio_file_path)
+        audio = AudioSegment.from_file(audio_file_path)  # trusted path: temp_audio/, an MP3 of convert_audio
         chunk_ms, overlap_ms = 10 * 60 * 1000, 10 * 1000
         step = chunk_ms - overlap_ms
-        os.makedirs(TEMP_AUDIO, exist_ok=True)
+        ensure_temp_dirs()
         paths = []
         for start in range(0, len(audio), step):
             end = min(start + chunk_ms, len(audio))
             path = os.path.join(TEMP_AUDIO, f"chunk_{uuid.uuid4()}.mp3")
-            audio[start:end].export(path, format="mp3", parameters=["-q:a", "5"])
+            audio[start:end].export(path, format="mp3", parameters=["-q:a", "5"])  # trusted path: temp_audio/
             paths.append(path)
             if end >= len(audio):
                 break
@@ -541,38 +626,32 @@ async def transcribe_audio(audio_file_path: str) -> str | None:
             logger.info("Transcribed chunk %d/%d", i + 1, len(chunk_paths))
         return " ".join(transcriptions) if transcriptions else None
     except Exception as e:  # noqa: BLE001
-        logger.error("Error splitting and transcribing audio: %s", e)
+        logger.error("Error splitting and transcribing audio: %s", content_log.error(e))
         return None
     finally:
         remove_files(chunk_paths)
 
 
 async def extract_video_screenshots(video_path: str) -> list[str]:
-    """Grab frames at 10%, 40%, 60%, 85% of the video into temp files."""
+    """Grab frames at 10%, 40%, 60%, 85% of a video in ``temp_audio/`` into temp files."""
     try:
-        result = await asyncio.to_thread(
-            subprocess.run,
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", video_path],
-            capture_output=True, text=True, timeout=30,
-        )
-        duration = float(result.stdout.strip())
+        duration = await asyncio.to_thread(_media_seconds, video_path)
     except Exception as e:  # noqa: BLE001
-        logger.warning("Error getting video duration: %s", e)
+        logger.warning("Error getting video duration: %s", content_log.error(e))
         return []
-    os.makedirs(TEMP_AUDIO, exist_ok=True)
+    ensure_temp_dirs()
     paths: list[str] = []
     for pos in (0.10, 0.40, 0.60, 0.85):
         output = os.path.join(TEMP_AUDIO, f"screenshot_{uuid.uuid4()}.jpg")
         try:
             await asyncio.to_thread(
-                subprocess.run,
-                ["ffmpeg", "-ss", str(duration * pos), "-i", video_path, "-vframes", "1", "-q:v", "2", "-y", output],
-                capture_output=True, timeout=30,
+                _ffmpeg, "ffmpeg", "-y", "-ss", str(duration * pos), *ONLY_MEDIA, "-i", video_path, "-vframes", "1", "-q:v", "2", output,
+                timeout=30,
             )
             if os.path.exists(output) and os.path.getsize(output) > 0:
                 paths.append(output)
         except Exception as e:  # noqa: BLE001
-            logger.warning("Error extracting screenshot at %d%%: %s", int(pos * 100), e)
+            logger.warning("Error extracting screenshot at %d%%: %s", int(pos * 100), content_log.error(e))
     return paths
 
 
@@ -602,21 +681,13 @@ async def describe_video_screenshots(screenshot_paths: list[str], transcription:
         content.append({"type": "text", "text": f"Frame at {label}:"})
         content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
     try:
-        response = await asyncio.to_thread(
-            openai_client().chat.completions.create,
-            model=VIDEO_FRAMES_MODEL,
-            messages=[{"role": "user", "content": content}],
-            # no max_completion_tokens: it would cap hidden reasoning + answer together
-            **openai_reasoning_options(VIDEO_FRAMES_MODEL),
-        )
-        _record_openai_usage(user_id, VIDEO_FRAMES_MODEL, response)
-        return response.choices[0].message.content or ""
+        return await asyncio.to_thread(_ask_openai, user_id, VIDEO_FRAMES_MODEL, content) or ""
     except Exception as e:  # noqa: BLE001
-        logger.error("Error describing video screenshots: %s", e)
+        logger.error("Error describing video screenshots: %s", content_log.error(e))
         return ""
 
 
-async def synthesize_speech(text: str, voice_id: str) -> bytes | None:
+async def synthesize_speech(text: str, voice_id: str, user_id: str | None = None) -> bytes | None:
     """ElevenLabs TTS in a worker thread; returns MP3 bytes or None on failure."""
     if not config.elevenlabs_api_key:
         return None
@@ -625,19 +696,20 @@ async def synthesize_speech(text: str, voice_id: str) -> bytes | None:
         from elevenlabs.client import ElevenLabs
 
         client = ElevenLabs(api_key=config.elevenlabs_api_key)
-        stream = client.text_to_speech.convert(text=text, voice_id=voice_id, model_id=TTS_MODEL)
-        return b"".join(stream)
+        with spend.paid_request():
+            stream = client.text_to_speech.convert(text=text, voice_id=voice_id, model_id=TTS_MODEL)
+            audio = b"".join(stream)
+            if user_id:
+                spend.record(user_id, TTS_MODEL, len(text) / 1000 * TTS_USD_PER_1K_CHARS)
+        return audio
 
     try:
         return await asyncio.to_thread(_tts)
     except Exception as e:  # noqa: BLE001
-        logger.error("Error generating audio: %s", e)
+        logger.error("Error generating audio: %s", content_log.error(e))
         return None
 
 
 def user_dir(user_id: str, *parts: str) -> Path:
-    path = Path(config.data_dir) / str(user_id)
-    for part in parts:
-        path = path / part
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    """``data/<uid>/<parts>`` as real folders (a link in the place of one is removed)."""
+    return safe_files.ensure_dir(Path(config.data_dir, str(user_id), *parts), root=config.data_dir)

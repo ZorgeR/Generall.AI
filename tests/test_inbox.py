@@ -11,6 +11,7 @@ import io
 import shutil
 import sys
 import threading
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -107,8 +108,11 @@ class FakeBot:
 
     async def download(self, file, destination=None, **kw):
         self.downloads.append(file)
-        with open(destination, "wb") as f:
-            f.write(self.payloads.get(file, b"data"))
+        """Into an open file (a workspace file, ``safe_files.open_write``) or to a temp path, as aiogram."""
+        if hasattr(destination, "write"):
+            destination.write(self.payloads.get(file, b"data"))
+        else:
+            Path(destination).write_bytes(self.payloads.get(file, b"data"))
 
     def of(self, name):
         return [kw for n, kw in self.calls if n == name]
@@ -493,7 +497,7 @@ async def test_a_leftover_still_preparing_is_awaited_not_redone(monkeypatch, qm,
     monkeypatch.setattr(inbox, "DRAIN_WAIT", 0.1)
     release = asyncio.Event()
 
-    async def slow_transcription(path):
+    async def slow_transcription(path, user_id=None):
         await release.wait()
         return "slow words"
 
@@ -575,6 +579,25 @@ async def test_an_album_flush_joins_the_running_turn_as_one_item(monkeypatch, qm
     assert [b["type"] for b in blocks] == ["text", "image", "image"] and "User sent 2 photo(s)." in blocks[0]["text"]
     assert later_turns == [] and waiting.delete.await_count == 1  # the "waiting for images" line goes away
     assert bot.reactions()[0] == (20, "👀")
+
+
+@pytest.mark.parametrize("cancelled", [True, False], ids=["cancel", "no money left"])
+async def test_an_album_that_never_ran_leaves_no_line_behind(monkeypatch, qm, quiet_media, later_turns, cancelled):
+    monkeypatch.setattr(messages, "MEDIA_GROUP_TIMEOUT", 0.01)
+    waiting = SimpleNamespace(message_id=900, edit_text=AsyncMock(), delete=AsyncMock())
+    monkeypatch.setattr(messages, "answer_md", AsyncMock(return_value=waiting))
+    qm.may_start = AsyncMock(return_value=False)
+    bot, gate = FakeBot({"p1": png_bytes()}), asyncio.Event()
+    if cancelled:
+        await qm.submit(Job(user_id=USER, label="first", run=lambda ctx: gate.wait()))
+    photo = [{"file_id": "p1", "file_unique_id": "p1u", "width": 10, "height": 10}]
+    await messages.on_photo(msg(20, photo=photo, media_group_id="g1"), bot, USER)
+    if cancelled:
+        await until(lambda: qm.status(USER).pending == 1)
+        assert waiting.delete.await_count == 0
+        await messages._cancel_for(USER)
+    await until(lambda: waiting.delete.await_count == 1)
+    assert later_turns == []
 
 
 async def test_an_agent_that_takes_no_inbox_keeps_todays_queue(monkeypatch, qm, later_turns):
@@ -746,7 +769,7 @@ async def test_an_inbox_closed_while_a_message_is_read_hands_it_back_only(monkey
 async def test_messages_sent_during_a_turn_are_prepared_two_at_a_time(monkeypatch, qm, later_turns, quiet_media):
     live = {"now": 0, "max": 0}
 
-    async def transcribe(path):
+    async def transcribe(path, user_id=None):
         live["now"] += 1
         live["max"] = max(live["max"], live["now"])
         await asyncio.sleep(0.05)
@@ -776,16 +799,16 @@ async def test_messages_sent_during_a_turn_are_prepared_two_at_a_time(monkeypatc
 
 
 async def test_two_documents_of_the_same_name_are_never_downloaded_at_once(monkeypatch, qm, later_turns, quiet_media):
-    writers: dict[str, int] = {}
-    peak = {"value": 0}
+    writers = peak = 0  # both downloads below are of the same name
 
     class SlowBot(FakeBot):
         async def download(self, file, destination=None, **kw):
-            writers[destination] = writers.get(destination, 0) + 1
-            peak["value"] = max(peak["value"], writers[destination])
+            nonlocal writers, peak
+            writers += 1
+            peak = max(peak, writers)
             await asyncio.sleep(0.05)
             await super().download(file, destination=destination)
-            writers[destination] -= 1
+            writers -= 1
 
     started, gate = asyncio.Event(), asyncio.Event()
 
@@ -802,7 +825,7 @@ async def test_two_documents_of_the_same_name_are_never_downloaded_at_once(monke
         await messages.on_document(msg(20 + i, document={"file_id": file_id, "file_unique_id": f"{file_id}u", "file_name": "Report.pdf"}), bot, USER)
     gate.set()
     await idle(qm)
-    assert bot.downloads == ["d1", "d2"] and peak["value"] == 1
+    assert bot.downloads == ["d1", "d2"] and peak == 1
     assert len(later_turns) == 1 and turn_prompt_text(later_turns[0]).count("report.pdf") >= 2
 
 
@@ -810,7 +833,7 @@ async def test_slash_cancel_stops_preparing_the_messages_requeued_from_a_turn(mo
     release = asyncio.Event()
     finished: list[str] = []
 
-    async def transcribe(path):
+    async def transcribe(path, user_id=None):
         await release.wait()
         finished.append(path)
         return "words"
@@ -1220,7 +1243,7 @@ async def test_a_window_hands_its_messages_to_a_turn_of_their_topic_that_started
 async def test_slash_cancel_drops_the_messages_in_the_window(qm, later_turns, quiet_media, window):
     release = asyncio.Event()
 
-    async def transcribe(path):
+    async def transcribe(path, user_id=None):
         await release.wait()
         return "words"
 

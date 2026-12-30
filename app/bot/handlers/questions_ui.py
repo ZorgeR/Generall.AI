@@ -13,6 +13,7 @@ import logging
 from aiogram import Bot, F, Router
 from aiogram.types import CallbackQuery, Message
 
+import content_log
 from bot import questions
 from bot.sender import ChatSender
 
@@ -28,7 +29,7 @@ async def _notify(callback: CallbackQuery, text: str) -> None:
     try:
         await callback.answer(text)
     except Exception as e:  # noqa: BLE001 - a stale callback id must not break the handler
-        logger.debug("Could not answer the callback: %s", e)
+        logger.debug("Could not answer the callback: %s", content_log.error(e))
 
 
 @router.callback_query(F.data.startswith(questions.CALLBACK_PREFIX))

@@ -139,7 +139,7 @@ async def test_prune_keeps_the_newest_turns_and_removes_both_files(workdir):
         record = make_record()
         await turn_actions.save(USER, record, f"reasoning {i}")
         ids.append(record.id)
-        os.utime(directory / f"{record.id}.json", ns=(10**18 + i, 10**18 + i))  # strictly ascending age
+        os.utime(directory / f"{record.id}.json", ns=(10**18 + i * 1000,) * 2)  # strictly ascending age
     newest = make_record()
     await turn_actions.save(USER, newest, "latest")
     kept = {p.stem for p in directory.glob("*.json")}
@@ -672,7 +672,7 @@ def tts(monkeypatch):
     gate = asyncio.Event()
     gate.set()
 
-    async def synthesize(text, voice_id):
+    async def synthesize(text, voice_id, user_id=None):
         calls.append((text, voice_id))
         await gate.wait()
         return b"mp3" if text != "fail" else None
