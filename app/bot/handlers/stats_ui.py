@@ -20,7 +20,8 @@ Callback data (checked most-specific first, as in the original):
     stats_user_<uid>          per-user stats
     stats_back_main           aggregated stats
 
-"🎁 Add Bonus", "🎟 Limit Resets" and "💵 Budget" (``grant_*``) are handled in ``grants_ui``.
+"💵 Bot budget" and a user's "🎁 Add Bonus", "🎟 Limit Resets" and "💵 Budget" (``grant_*``) are handled in
+``grants_ui``.
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ from aiogram.filters import Command
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 import content_log
-from bot import stats_chart, stats_report
+from bot import notices, stats_chart, stats_report
 from bot.auth import auth
 from bot.limits import get_quota
 from bot.ui import answer_md, edit_md, escape_markdown
@@ -102,6 +103,8 @@ async def _main_view(bot: Bot) -> tuple[stats_report.StatsReport, dict[str, str]
         inline_keyboard=[[
             InlineKeyboardButton(text="👥 View Users", callback_data="stats_users_page_1"),
             InlineKeyboardButton(text="📈 Chart", callback_data="stats_chart_all"),
+        ], [
+            notices.TOTAL_BUTTON,
         ], [
             InlineKeyboardButton(text="🎟 Limit resets for everyone", callback_data="grant_resets_all"),
         ]]

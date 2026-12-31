@@ -186,13 +186,14 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             already?), pending(), record() (a paid
                             call outside the agent loop), due_alert(); see "Spending limits"
     limits.py               get_quota(user_id, unattended=) → Quota (used, limit, bonus_left, tickets, spent_usd, budget_usd,
-                            blocked_by "budget" | "actions" | "total" | None in that order, frees_at, allowed, can_reset), admit()
+                            blocked_by "budget" | "actions" | "total" | None in that order, frees_at, allowed, can_reset: only
+                            while blocked_by is None or "actions"), admit()
                             (the same for a turn about to start: every way into the agent asks it), out_of_money() (async:
                             only the dollars, for what was let in before), limit_reason, limit_reached_text
                             (≤ 200 characters: also a callback alert), usage_line (the status line: actions only, cheap)
     notices.py              what a limit makes the bot say: limit_message + buttons (🎟 Use a limit reset, 🙋 Ask for more),
                             tasks_paused (once until the announced time) / tasks_resumed, task_switched_off, result_waits, watch_day_budget
-                            (the admin's 80% / 100% alerts, day_keyboard)
+                            (the admin's 80% / 100% alerts, day_keyboard; day_buttons: the next two of DAY_BUDGETS)
     broadcast.py            the one sender of bulk notifications (limit resets) and deliver() for a single one (bonus, notices): one
                             message at a time, PER_SECOND 20 (Telegram: ~30 bulk messages/s per bot), a 429 pauses the whole
                             run for retry_after, 403 = blocked, network errors retried (RETRY_DELAYS); outbox =
@@ -279,7 +280,8 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             confirm); their grant_ buttons carry a per-page token, so double taps and older pages do nothing;
                             the open form (_form, in memory) takes the admin's next text (form_text, INPUT_TIMEOUT 10 min);
                             "💵 Budget" of a user, send_request / answer_request (a user's "Ask for more", answered with one
-                            tap, once per message, also after a restart), set_day_budget (the buttons of a day alert)
+                            tap, once per message, also after a restart), set_day_budget (the buttons of a day alert),
+                            "💵 Bot budget" (show_total: today, every day, each user; set_total for good, set_today)
       widget_queries.py     taps inside a widget that ask the bot (`widget_query`, unknown to aiogram): WidgetQueryMiddleware
                             (outer, on dp.update) → handle_query: answered at once (ACK {"ok":true} or {"ok":false,"error"}),
                             only for a widget of the registry with allow_queries; joins the running turn of the widget's
@@ -405,7 +407,7 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             /opt/pw-browsers, non-root user "runner", passwordless sudo for apt only)
   stats.py                  StatsTracker singleton: SQLite data/stats.db, per-user action limits, bonuses and limit resets
                             (get_quota, add_bonus, use_reset, create_reset_campaign, the notice outbox), budgets (get_spend,
-                            get_spend_today, user / day budgets, spend_frees_at, actions_free_at), claim_notice /
+                            get_spend_today, user / day / default budgets, spend_frees_at, actions_free_at), claim_notice /
                             shorten_notice / clear_notice (say or do a thing once, across restarts), the /usage helpers
                             get_user_usage_summary(user_id, days=30, daily_days=7) and get_user_workspace_size(user_id)
                             (safe_files.usage: symlinks to files by their own size, never followed)
@@ -798,10 +800,18 @@ one of the user's actions, so its answer names the money only); a refused job is
 no turn but costs money asks the same: 🔊 Listen, and each further part of a long document (`media.process_large_text`,
 `spend.exhausted`), which then ends with the parts read so far.
 
-- Amounts: `USER_BUDGET_USD` (25; the admin sets another one per user in `/stats` → user → 💵 Budget, table
-  `user_budgets`), `DAILY_BUDGET_USD` (50, everyone together; raised for one day by the buttons of an alert, table
-  `day_budgets`), `MAX_AGENT_TASKS` (10 scheduled agent tasks per user, switched-off ones included, checked under the
-  reminders lock in `schedule_reminder`). 0 = no limit. A bonus or a limit reset changes the actions only.
+- Amounts (0 = no limit), first match wins: a user's own (`/stats` → user → 💵 Budget, table `user_budgets`), the one the
+  admin set for each user (`/stats` → 💵 Bot budget, table `default_budgets` kind "user"), `USER_BUDGET_USD` (25);
+  and for everyone together the one set for every day (`default_budgets` kind "day"), `DAILY_BUDGET_USD` (50); the
+  buttons of an alert or of that page also give one day more (table `day_budgets`). So the environment only gives the
+  starting values: read them through `spend.default_budget(kind)` / `day_budget()`, never `config` directly. What the
+  admin sets counts at once and outlives a deploy. Today's own amount counts only while it is the larger one, so a
+  change for every day never takes back what today was given (`spend.day_budget`).
+- `MAX_AGENT_TASKS`: 10 scheduled agent tasks per user, switched-off ones included, checked under the reminders lock in
+  `schedule_reminder`; 0 = any number.
+- A bonus or a limit reset changes the actions only, so `Quota.can_reset` is False while `blocked_by` is "budget" or
+  "total": no reset button in `/usage`, and a tap on an older one spends nothing. With the actions AND the day's budget
+  used up (`blocked_by` "actions") the reset is offered: it lets the user go on at 00:00 UTC.
 - The admin: their own messages are never held back, but all their spending counts towards the day. Turns nobody waits
   for (`unattended=True`: scheduled tasks, "background task finished" turns) stop with the day's budget for the admin too,
   until the agent has read a message of theirs in it (`TurnSpend.unattended` is asked each time).
@@ -833,7 +843,7 @@ no turn but costs money asks the same: 🔊 Listen, and each further part of a l
   notice (`BackgroundTask.held`, `announce_held`).
 - "🙋 Ask for more" (`usage_ask`; only when the user's own limit is used up and there is an admin): one request per user
   in 24 h (`ask:<uid>`) with buttons that give what is missing; each message can be answered once (`answered:<chat>:<message>:<actions|budget>`).
-  A button never lowers a budget (the presets of the budget page can).
+  A button under a message never lowers a budget (the presets of the budget pages can).
 - The admin hears at 80% and 100% of the day's budget (`spend.ALERT_LEVELS`, `watch_day_budget` after every recorded turn
   and when the budget holds someone back or was raised; key `daily<level>:<day>:<budget>`, so a raised budget counts anew).
 - `status` / `get_quota` read SQLite (indexed, about a millisecond) and fail open inside a turn: a busy database never
@@ -1409,7 +1419,8 @@ data/
                                     user_id,resets,used,expires_at,notice pending|sent|blocked|failed),
                                     usage_events(user_id,timestamp,model,api_calls,input/output/cache_read/cache_write_tokens,tool_calls,duration_s,cost_usd),
                                     user_budgets(user_id,budget_usd: 0 = unlimited, no row = the default), day_budgets(day YYYY-MM-DD UTC,
-                                    budget_usd), notices(key,at: claim_notice)
+                                    budget_usd), default_budgets(kind day|user,budget_usd: no row = the environment's),
+                                    notices(key,at: claim_notice)
   mcp_servers.json                  (or MCP_SERVERS_FILE) the admin's MCP servers, hand-edited, offered to every user, read-only in /mcp,
                                     never rewritten by the bot: {"servers": [{name, url, transport: "http"|"sse", headers: {...}, enabled}]};
                                     may be absent
@@ -1771,7 +1782,7 @@ SearchTools and the embeddings `OpenAI` are per instance; ElevenLabs is per call
 | `MCP_TOKEN_KEY` (unset) | bot/mcp_store (first use) | Fernet key (urlsafe base64 of 32 bytes) encrypting stored MCP OAuth tokens and client registrations; a PROD secret, generated once; unset → `data/.mcp_token_key` (generated, WARNING) |
 | `MCP_TOKEN_KEY_OLD` (unset) | bot/mcp_store | comma-separated decrypt-only keys (rotation: values move to `MCP_TOKEN_KEY` on their next write); an invalid key is logged and skipped |
 | `COMPOSE_PROFILES`, `CLOUDFLARE_TUNNEL_TOKEN` | docker compose (from `.env`) | `COMPOSE_PROFILES=tunnel` starts the `cloudflared` service with `TUNNEL_TOKEN=$CLOUDFLARE_TUNNEL_TOKEN` (the bot ignores both) |
-| `USER_BUDGET_USD` (25), `DAILY_BUDGET_USD` (50), `MAX_AGENT_TASKS` (10) | bot/config (read once at import; blank or not a number = the default) | spending limits: per user over 30 days, everyone together per UTC day (a `$` is allowed, estimates from `models.py`), scheduled agent tasks per user; 0 = none; see "Spending limits" |
+| `USER_BUDGET_USD` (25), `DAILY_BUDGET_USD` (50), `MAX_AGENT_TASKS` (10) | bot/config (read once at import; blank or not a number = the default) | spending limits: per user over 30 days, everyone together per UTC day (a `$` is allowed, estimates from `models.py`), scheduled agent tasks per user; 0 = none; the two budgets are only the starting values: the admin's own in `/stats` → 💵 Bot budget win; see "Spending limits" |
 | `LOG_CONTENT` (false) | content_log (read at each line) | true = chat texts, tool arguments and error texts go into the log (one WARNING at startup); debugging on one's own machine only |
 | `MAX_CONCURRENT_TURNS` (8), `TURN_TIMEOUT_SECONDS` (1800), `DROP_PENDING_UPDATES` (true) | bot/config | queue caps, see "Queues" |
 | `MESSAGE_WINDOW_SECONDS` (1.5) | bot/config (read once at import; blank or not a number = 1.5, negative = 0) | the message window: a message that does not join a running turn waits this long for the next one of its chat and topic, each new one extends it (at most `messages.MESSAGE_WINDOW_MAX` 30 s), and they become one turn; 0 = off (every message queued at once, as before); `tests/conftest.py` sets 0 |
@@ -1842,6 +1853,7 @@ name; a new temp dir needs its own `.gitignore` line).
   `turn_<retry|cont|listen|reason>_<turn id>` / `turn_fu_<turn id>_<i>` (turn buttons; a `turn_` catch-all
   answers "expired"), `stats_`, `grant_bonus_<uid>` / `grant_resets_<uid|all>` / `grant_budget_<uid>` / `grant_setbudget_<uid>_<usd|default>`
   / `grant_askadd_<uid>_<n>` / `grant_askbudget_<uid>_<usd>` / `grant_askno_<uid>` / `grant_day_<YYYY-MM-DD>_<usd>` /
+  `grant_total[_<day|user>]` / `grant_settotal_<day|user>_<usd|default>` / `grant_today_<YYYY-MM-DD>_<usd|usual>` /
   `grant_<action>_<token>[_<value>]` (`grants_ui.grant_button`), `usage_refresh`, `usage_show`, `usage_reset`, `usage_resetyes_<left>`, `usage_ask` (`usage_ui.usage_button`
   matches `usage_`), `profile_`
   (`profile_refresh`, `profile_clear`, `profile_clear_yes`, `profile_cancel` → `profile_ui.profile_button`),

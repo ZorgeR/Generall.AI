@@ -389,9 +389,10 @@ async def test_the_page_toggle_reaches_the_agent_and_the_answer_buttons(monkeypa
     assert any(d.startswith("turn_retry_") for d in buttons(bot.of("edit_message_text")[-1]))  # actions still there
 
 
-def test_the_agent_prompt_follows_the_stored_setting(tmp_path):
+def test_the_agent_prompt_follows_the_stored_setting(tmp_path, monkeypatch):
     for name in ("OPENAI_API_KEY", "GOOGLE_API_KEY", "TAVILY_API_KEY", "ANTHROPIC_API_KEY"):
         os.environ.setdefault(name, "x")
+    monkeypatch.delitem(sys.modules, "stats")  # agents.main keeps the tracker of its first import, for every later test file
     import agents.main as agents_main
 
     us = UserSettings(USER)
@@ -459,6 +460,10 @@ ROUTING = {
     "grant_askbudget_42_50": "grants_ui.grant_button",
     "grant_askno_42": "grants_ui.grant_button",
     "grant_day_2026-12-30_75": "grants_ui.grant_button",
+    "grant_today_2026-12-30_usual": "grants_ui.grant_button",
+    "grant_total": "grants_ui.grant_button",
+    "grant_total_day": "grants_ui.grant_button",
+    "grant_settotal_user_35": "grants_ui.grant_button",
     "profile_refresh": "profile_ui.profile_button",
     "profile_clear_yes": "profile_ui.profile_button",
     "mcp_toggle_github": "mcp_ui.mcp_button",

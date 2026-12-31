@@ -242,6 +242,7 @@ async def flush_reactions() -> None:
     """Wait for the ✍ reactions in flight (tests)."""
     while _reaction_tasks:
         await asyncio.gather(*list(_reaction_tasks), return_exceptions=True)
+        await asyncio.sleep(0)  # the callback that takes a finished one out of the set comes after it
 
 
 # ---- the inbox -----------------------------------------------------------------------------------

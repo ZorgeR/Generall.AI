@@ -42,7 +42,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "blocked", set())
     budgets = replace(config, user_budget_usd=25.0, daily_budget_usd=50.0)
     monkeypatch.setattr(spend, "config", budgets)
-    monkeypatch.setattr(grants_ui, "config", budgets)
     spend.reset()
     grants_ui.reset()
     stats_ui._names.clear()
@@ -386,10 +385,12 @@ async def test_the_admin_is_told_at_each_level_and_raises_todays_budget(tracker)
     await alert(bot)
     message, buttons = sent_message(bot.sent[-1])
     day = spend.today()
-    assert buttons == {"Today $75": f"grant_day_{day}_75", "Today $100": f"grant_day_{day}_100", "♾ No limit today": f"grant_day_{day}_0"}
+    assert buttons == {"Today $75": f"grant_day_{day}_75", "Today $100": f"grant_day_{day}_100", "♾ No limit today": f"grant_day_{day}_0",
+                       "💵 Bot budget": "grant_total"}
     await tap(buttons["Today $100"], message, bot)
     await tap(buttons["Today $100"], message, bot)
     assert spend.day_budget() == 100 and "✅ Today's budget is now $100.00." in message.edit_text.await_args_list[0].args[0]
+    assert last(message.edit_text)[1] == {"💵 Bot budget": "grant_total"}  # to make it stay
     await tap(buttons["Today $75"], early, bot)
     assert spend.day_budget() == 100 and "already $100.00" in last(early.edit_text)[0]  # never lowered
     await alert(bot)
@@ -418,7 +419,7 @@ async def test_a_raise_that_is_used_up_already_is_said_with_larger_ones(tracker)
     await tap(buttons["Today $75"], message, bot)
     await notices.settled()
     text, buttons = bot.sent[-1]["text"], sent_message(bot.sent[-1])[1]
-    assert "$171.00 of $75.00" in text and list(buttons) == ["Today $225", "Today $300", "♾ No limit today"]
+    assert "$171.00 of $75.00" in text and list(buttons) == ["Today $250", "Today $500", "♾ No limit today", "💵 Bot budget"]
 
 
 async def test_an_alert_that_did_not_arrive_is_sent_with_the_next_turn(tracker):
@@ -436,14 +437,15 @@ async def test_the_stats_page_shows_and_sets_the_budgets(tracker):
     act(tracker, 1)
     bot, page = FakeBot(), make_message()
     await tap("stats_back_main", page, bot)
-    assert "💵 Today $26.00 of $50.00" in last(page.edit_text)[0]
+    text, buttons = last(page.edit_text)
+    assert "💵 Today $26.00 of $50.00" in text and buttons["💵 Bot budget"] == "grant_total"
     await tap("stats_user_42", page, bot)
     text, buttons = last(page.edit_text)
     assert "$26.00/$25.00 (default) · ⛔ used up" in text and buttons["💵 Budget"] == "grant_budget_42"
     await tap(buttons["💵 Budget"], page, bot)
     text, buttons = last(page.edit_text)
     assert "*$25.00 (default)*" in text and "*$26.00*" in text
-    assert list(buttons) == ["$5", "$10", "$25", "$50", "$100", "$250", "♾ Unlimited", "Default ($25.00)", "⬅️ Back to User"]
+    assert list(buttons) == ["$5", "$10", "$25", "$35", "$50", "$75", "$100", "$250", "♾ Unlimited", "Default ($25.00)", "⬅️ Back to User"]
     await tap(buttons["$50"], page, bot)
     assert "$26.00/$50.00" in last(page.edit_text)[0] and bot.to(USER) == ["💵 Your budget is now $50.00 for 30 days, $26.00 of it used. You can go on."]
     await tap(buttons["♾ Unlimited"], page, bot)
@@ -457,6 +459,211 @@ async def test_the_stats_page_shows_and_sets_the_budgets(tracker):
     assert len(bot.to(USER)) == 1  # only good news to someone who was waiting for it
     await tap("grant_budget_1", page, bot)
     assert "The admin has no budget" in last(page.edit_text)[0]
+
+
+# ---- the bot's budget, set by the admin ------------------------------------------------------------
+async def open_total(page, bot):
+    await tap("grant_total", page, bot)
+    return last(page.edit_text)
+
+
+async def test_the_admin_sets_the_budget_of_every_day_without_a_deploy(tracker, monkeypatch):
+    pay(tracker, 60, user_id="7")
+    bot, page = FakeBot(), make_message()
+    assert get_quota(USER).blocked_by == "total"
+    text, buttons = await open_total(page, bot)
+    assert "Today: *$60.00* of *$50.00*\n`██████████` ⛔ used up\nEvery day: *$50.00* (default)\nEach user: *$25.00* for 30 days (default)" in text
+    day = spend.today()
+    assert buttons == {
+        "Today $75": f"grant_today_{day}_75", "Today $100": f"grant_today_{day}_100", "♾ No limit today": f"grant_today_{day}_0",
+        "📅 Every day": "grant_total_day", "👤 Each user": "grant_total_user", "📊 Back to Stats": "stats_back_main",
+    }
+    await tap(buttons["📅 Every day"], page, bot)
+    text, buttons = last(page.edit_text)
+    assert "Now: *$50.00*" in text and "`DAILY_BUDGET_USD`" in text
+    assert list(buttons) == ["$10", "$25", "$35", "$50", "$75", "$100", "$250", "$500", "♾ No limit", "Default ($50.00)", "⬅️ Back"]
+    await tap(buttons["$75"], page, bot)
+    text, _ = last(page.edit_text)
+    assert text.startswith("✅ Every day: $75.00.\n\n💵 *Bot budget*") and "of *$75.00*\n`████████░░`\nEvery day: *$75.00*\n" in text
+    assert get_quota(USER).allowed  # at once, today included
+
+    # a new day and a deploy with another value: what the admin set stays
+    monkeypatch.setattr(spend, "config", replace(config, user_budget_usd=5.0, daily_budget_usd=20.0))
+    monkeypatch.setattr(spend, "today", lambda: "2099-01-01")
+    assert spend.day_budget() == 75 and type(tracker)().get_default_budget("day") == 75
+    await tap("grant_settotal_day_default", page, bot)
+    assert spend.day_budget() == 20 and "Every day: *$20.00* (default)" in last(page.edit_text)[0]
+    await tap("grant_settotal_day_0", page, bot)
+    text, buttons = last(page.edit_text)
+    assert spend.day_budget() is None and "of *no limit*\nEvery day: *no limit*\n" in text and "♾ No limit today" not in buttons
+
+
+async def test_the_budget_of_each_user_is_set_in_one_place(tracker):
+    pay(tracker, 30, user_id=USER)
+    tracker.set_user_budget("7", 10)
+    bot, page = FakeBot(), make_message()
+    assert get_quota(USER).blocked_by == "budget"
+    await tap("grant_total_user", page, bot)
+    text, buttons = last(page.edit_text)
+    assert "Now: *$25.00*" in text and list(buttons)[:8] == ["$5", "$10", "$25", "$35", "$50", "$75", "$100", "$250"]
+    await tap(buttons["$35"], page, bot)
+    assert last(page.edit_text)[0].startswith("✅ Each user: $35.00.") and "Each user: *$35.00* for 30 days\n" in last(page.edit_text)[0]
+    quota = get_quota(USER)
+    assert quota.allowed and quota.budget_usd == 35 and quota.budget_is_default
+    assert get_quota("7").budget_usd == 10 and get_quota(ADMIN).budget_usd is None
+    await tap("grant_budget_42", page, bot)
+    text, buttons = last(page.edit_text)
+    assert "*$35.00 (default)*" in text and "Default ($35.00)" in buttons
+    await tap("grant_settotal_user_0", page, bot)
+    assert get_quota(USER).budget_usd is None and "Each user: *no limit*\n" in last(page.edit_text)[0]
+    await tap("grant_budget_42", page, bot)
+    assert "*Unlimited (default)*" in last(page.edit_text)[0] and "Default (unlimited)" in last(page.edit_text)[1]
+    await tap("grant_settotal_day_100", page, bot)
+    await tap("grant_settotal_user_default", page, bot)
+    assert get_quota(USER).budget_usd == 25 and spend.day_budget() == 100  # the other budget is not touched
+
+
+async def test_today_only_and_back(tracker):
+    pay(tracker, 60, user_id="7")
+    bot, page = FakeBot(), make_message()
+    _, buttons = await open_total(page, bot)
+    older = buttons["Today $75"]
+    await tap(buttons["Today $100"], page, bot)
+    await notices.settled()
+    text, buttons = last(page.edit_text)
+    assert text.startswith("✅ Today's budget is now $100.00.") and "of *$100.00* (today only)" in text and "Every day: *$50.00*" in text
+    await tap(older, page, bot)
+    assert spend.day_budget() == 100 and "already $100.00" in last(page.edit_text)[0]
+    await tap("grant_settotal_day_75", page, bot)  # a smaller one for every day does not take it back
+    text, buttons = last(page.edit_text)
+    assert spend.day_budget() == 100 and spend.default_budget(spend.DAY) == 75 and "(today only)" in text
+    pay(tracker, 16, user_id="7")
+    bot.sent.clear()
+    await tap(buttons["↩️ Today as every day ($75.00)"], page, bot)
+    await notices.settled()
+    assert "$76.00 of $75.00" in bot.to(ADMIN)[0]  # it holds everyone back now: said at once
+    text, buttons = last(page.edit_text)
+    assert spend.day_budget() == 75 and "(today only)" not in text and not any(b.startswith("↩️") for b in buttons)
+    await tap("grant_today_2020-01-01_500", page, bot)  # a page of another day
+    assert spend.day_budget() == 75 and tracker.get_day_budget("2020-01-01") is None
+    await notices.settled()
+
+
+@pytest.mark.parametrize("own, usual, today", [
+    (100, 75, 100), (100, 100, 100), (100, 250, 250), (100, 0, None), (0, 75, None), (0, 0, None), (100, None, 100), (40, None, 50), (None, 75, 75),
+])
+def test_a_budget_for_every_day_never_takes_todays_back(tracker, own, usual, today):
+    if own is not None:
+        tracker.set_day_budget(spend.today(), own)
+    tracker.set_default_budget(spend.DAY, usual)
+    assert spend.day_budget() == today
+
+
+async def test_a_corrected_budget_for_every_day_leaves_today_alone(tracker):
+    """One tap too high and the right one after it: today still has what it was given."""
+    pay(tracker, 55, user_id="7")
+    bot, page = FakeBot(), make_message()
+    await tap(f"grant_today_{spend.today()}_75", page, bot)
+    for mistake in ("0", "100", "75"):
+        await tap(f"grant_settotal_day_{mistake}", page, bot)
+        assert "(today only)" not in last(page.edit_text)[0]
+        await tap("grant_settotal_day_50", page, bot)
+        assert spend.day_budget() == 75 and get_quota(USER).allowed and "of *$75.00* (today only)" in last(page.edit_text)[0]
+    await notices.settled()
+
+
+@pytest.mark.parametrize("value, notice", [("75", "$75.00 for 30 days, $26.00 of it used"), ("0", "unlimited")])
+async def test_who_asked_hears_the_answer_when_everyone_got_more(tracker, value, notice):
+    pay(tracker, 26, user_id=USER)
+    bot = FakeBot()
+    await press("usage_ask", bot)
+    request, buttons = sent_message(bot.sent[-1])
+    await tap(f"grant_settotal_user_{value}", make_message(), bot)
+    assert bot.to(USER) == []
+    await tap(buttons["💵 Budget $50.00"], request, bot)
+    assert bot.to(USER) == [f"💵 Your budget is now {notice}. You can go on."] and get_quota(USER).budget_is_default
+    assert "The budget is already" in last(request.edit_text)[0]
+
+
+@pytest.mark.parametrize("budget, spent, offered", [
+    (50, 41, [75, 100]), (35, 36, [50, 75]), (50, 74.9, [75, 100]), (50, 75, [100, 250]), (12.5, 0, [25, 35]),
+    (250, 260, [500, 800]), (500, 0, [800, 1200]), (500, 5000.5, [7600, 11400]),
+])
+def test_the_amounts_offered_for_today_are_above_what_is_spent(budget, spent, offered):
+    [raises, _] = notices.day_buttons(budget, spent, "day")
+    assert [b.text for b in raises] == [f"Today ${n}" for n in offered]
+    assert [float(b.callback_data.rsplit("_", 1)[1]) for b in raises] == offered
+
+
+async def test_an_alert_leads_to_the_page(tracker):
+    pay(tracker, 55, user_id=USER)
+    bot = FakeBot()
+    await alert(bot)
+    message, buttons = sent_message(bot.sent[-1])
+    await tap(buttons["💵 Bot budget"], message, bot)
+    assert last(message.edit_text)[0].startswith("💵 *Bot budget*")
+    await tap("grant_settotal_day_35", message, bot)  # less than what is spent: said again, with what helps
+    await notices.settled()
+    assert len(bot.sent) == 2 and "$55.00 of $35.00" in bot.sent[-1]["text"]
+
+
+async def test_waiting_for_the_alerts_ends_when_one_has_just_finished():
+    async def quick():
+        pass
+
+    task = asyncio.create_task(quick())
+    notices._running.add(task)
+    while not task.done():
+        await asyncio.sleep(0)
+    task.add_done_callback(notices._running.discard)  # runs with the next step of the loop
+    await notices.settled()
+    assert not notices._running
+
+
+# ---- limit resets while there is no money ------------------------------------------------------------
+@pytest.mark.parametrize("payer, amount, used", [(USER, 26, 20), (USER, 26, 50), ("7", 60, 20)],
+                         ids=["own budget", "own budget and actions", "day budget"])
+async def test_a_limit_reset_is_not_wasted_while_a_budget_is_used_up(tracker, payer, amount, used):
+    act(tracker, used)
+    give_resets(tracker, resets=2)
+    page = make_message(chat_id=42)
+    await usage_ui.usage_command(page, user_id=USER)
+    assert "🎟 Use a limit reset" in last(page.answer)[1] and "brings back actions" not in last(page.answer)[0]
+    await tap_usage("usage_reset", page)
+    confirm = last(page.edit_text)[1]["✅ Reset my limit"]
+    pay(tracker, amount, user_id=payer)
+    await usage_ui.usage_command(page, user_id=USER)
+    text, buttons = last(page.answer)
+    assert "🎟 Use a limit reset" not in buttons and "🎟 *2 limit resets:*" in text and "brings back actions, not budget" in text
+    for data in ("usage_reset", confirm):  # buttons of older messages
+        await tap_usage(data, page)
+        assert last(page.edit_text)[0].startswith("📊 *Your usage*") and "✅ Reset my limit" not in last(page.edit_text)[1]
+    assert get_quota(USER).resets == 2 and get_quota(USER).used == used
+    if payer == USER:
+        tracker.set_user_budget(USER, 100)
+    else:
+        tracker.set_day_budget(spend.today(), 100)
+    await tap_usage(confirm, page)
+    assert get_quota(USER).resets == 1 and get_quota(USER).used == 0
+
+
+async def tap_usage(data, page):
+    await usage_ui.usage_button(SimpleNamespace(data=data, message=page, answer=AsyncMock(), bot=FakeBot()), user_id=USER)
+
+
+@pytest.mark.parametrize("day_used_up", [False, True])
+async def test_a_reset_is_offered_when_the_actions_are_used_up(tracker, day_used_up):
+    act(tracker, 50)
+    give_resets(tracker)
+    if day_used_up:  # they can go on at midnight with the reset, without it only in weeks
+        pay(tracker, 60, user_id="7")
+    page = make_message(chat_id=42)
+    await usage_ui.usage_command(page, user_id=USER)
+    text, buttons = last(page.answer)
+    assert list(buttons)[0] == "🎟 Use a limit reset" and "only helps once" not in text
+    await tap_usage("usage_resetyes_1", page)
+    quota = get_quota(USER)
+    assert quota.used == 0 and quota.blocked_by == ("total" if day_used_up else None)
 
 
 # ---- run_turn --------------------------------------------------------------------------------------

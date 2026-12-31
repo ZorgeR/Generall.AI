@@ -74,7 +74,9 @@ class Quota:
 
     @property
     def can_reset(self) -> bool:
-        return bool(self.limit and self.resets and self.used)
+        """A limit reset would do something: it brings back actions, not money. So not while the user's own budget
+        is used up, and with that of the day only when the actions are used up too (they go on at midnight)."""
+        return bool(self.limit and self.resets and self.used) and self.blocked_by in (None, "actions")
 
 
 def _actions(user_id: str) -> dict[str, Any]:

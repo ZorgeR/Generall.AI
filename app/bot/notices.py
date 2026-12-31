@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any
@@ -30,7 +31,9 @@ logger = logging.getLogger(__name__)
 
 RESET_BUTTON = InlineKeyboardButton(text="🎟 Use a limit reset", callback_data="usage_reset")
 ASK_BUTTON = InlineKeyboardButton(text="🙋 Ask for more", callback_data="usage_ask")
+TOTAL_BUTTON = InlineKeyboardButton(text="💵 Bot budget", callback_data="grant_total")  # the admin's (grants_ui)
 TASK_PREVIEW = 200  # characters of a task's text in a notice
+DAY_BUDGETS = (10, 25, 35, 50, 75, 100, 250, 500)  # USD for one day, everyone together: what the admin's buttons offer
 
 _running: set[asyncio.Task] = set()
 
@@ -132,17 +135,26 @@ async def result_waits(user_id: str, quota: Quota, tools: list[str]) -> tuple[st
 
 
 # ---- to the admin -----------------------------------------------------------------------------------
-def day_keyboard(budget: float, spent: float = 0.0) -> InlineKeyboardMarkup:
+def _larger_amounts(budget: float, spent: float) -> list[int]:
+    """The next two of ``DAY_BUDGETS`` above the budget and what is spent; past the last one, hundreds."""
+    amounts = [n for n in DAY_BUDGETS if n > max(budget, spent)][:2]
+    while len(amounts) < 2:
+        amounts.append(math.ceil(max(budget, spent, *amounts) * 1.5 / 100) * 100)
+    return amounts
+
+
+def day_buttons(budget: float, spent: float, action: str) -> list[list[InlineKeyboardButton]]:
     """Raise today's budget to an amount above what is spent (never "by" one: a second tap changes
-    nothing) or remove it."""
+    nothing) or remove it. ``action``: the ``grant_*`` callback that does it."""
     day = spend.today()
-    while 0 < budget * 1.5 <= spent:
-        budget *= 2
-    raises = [InlineKeyboardButton(text=f"Today ${amount:g}", callback_data=f"grant_day_{day}_{amount:g}")
-              for amount in (round(budget * 1.5, 2), round(budget * 2, 2))]
-    return InlineKeyboardMarkup(inline_keyboard=[
-        raises, [InlineKeyboardButton(text="♾ No limit today", callback_data=f"grant_day_{day}_0")],
-    ])
+    raises = [InlineKeyboardButton(text=f"Today ${amount}", callback_data=f"grant_{action}_{day}_{amount}")
+              for amount in _larger_amounts(budget, spent)]
+    return [raises, [InlineKeyboardButton(text="♾ No limit today", callback_data=f"grant_{action}_{day}_0")]]
+
+
+def day_keyboard(budget: float, spent: float = 0.0) -> InlineKeyboardMarkup:
+    """Under an alert: for today with one tap, or the page that changes it for good."""
+    return InlineKeyboardMarkup(inline_keyboard=[*day_buttons(budget, spent, "day"), [TOTAL_BUTTON]])
 
 
 async def _alert_day_budget(bot: Bot) -> None:
@@ -175,3 +187,4 @@ async def settled() -> None:
     """Wait for the alerts under way (tests)."""
     while _running:
         await asyncio.gather(*_running)
+        await asyncio.sleep(0)  # the callback that takes a finished one out of the set comes after it
