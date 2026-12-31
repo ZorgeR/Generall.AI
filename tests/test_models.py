@@ -40,7 +40,7 @@ def test_defaults(clean_models):
     assert m.VIDEO_FRAMES_MODEL == "gpt-6-luna"
     assert m.OPENAI_REASONING_EFFORT == "high"
     assert m.OPENAI_REASONING_MODELS == {"gpt-6.2-sol", "gpt-6-luna"}
-    assert m.WHISPER_MODEL == "whisper-1"
+    assert m.WHISPER_MODEL == "gpt-transcribe"  # whisper-1 is shut down on 2027-02-26
     assert m.EMBEDDING_MODEL == "text-embedding-3-small"
     assert m.EMBEDDING_DIMENSION == 1536
     # the -preview ids were shut down on 2026-06-25: Nano Banana 3 and the GA Pro image model replace them
@@ -203,7 +203,14 @@ def test_every_default_model_has_a_price(monkeypatch):
     monkeypatch.setattr(models, "VIDEO_TOOLS_ENABLED", True)
     assert models.unpriced_models() == []
     monkeypatch.setattr(models, "ANTHROPIC_MODEL", "claude-next")
-    assert models.unpriced_models() == ["claude-next"]
+    monkeypatch.setattr(models, "WHISPER_MODEL", "gpt-transcribe-next")
+    assert models.unpriced_models() == ["claude-next", "gpt-transcribe-next"]
+
+
+def test_a_transcription_is_priced_by_the_minute():
+    assert models.estimate_transcription_cost("gpt-transcribe", 90) == pytest.approx(0.00675)
+    assert models.estimate_transcription_cost("whisper-1", 90) == pytest.approx(0.009)
+    assert models.estimate_transcription_cost("gpt-transcribe-next", 90) == 0
 
 
 @pytest.mark.parametrize("tool, args, usd", [

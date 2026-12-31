@@ -68,7 +68,7 @@ async def test_no_user_or_no_usage_records_nothing(tracker, monkeypatch, tmp_pat
     assert tracker.rows == []
 
 
-# ---- Claude, Whisper, ElevenLabs ------------------------------------------------------------
+# ---- Claude, transcription, ElevenLabs ------------------------------------------------------------
 def _claude(monkeypatch, usage):
     calls = []
 
@@ -120,11 +120,15 @@ async def test_a_long_document_stops_with_the_budget(tracker, monkeypatch, tmp_p
     assert answer.startswith("Only 2 of 3 parts of this") and "the user's budget is used up" in answer and answer.count("a summary") == 2
 
 
+def _speech(create):
+    """The OpenAI client, with ``create`` returning the transcribed text."""
+    return SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=lambda **kw: SimpleNamespace(text=create(**kw)))))
+
+
 async def test_a_transcription_costs_its_minutes(tracker, monkeypatch, tmp_path):
     audio = tmp_path / "v.mp3"
     audio.write_bytes(b"m" * 480_000)
-    monkeypatch.setattr(media, "whisper_client", lambda: SimpleNamespace(
-        audio=SimpleNamespace(transcriptions=SimpleNamespace(create=lambda **kw: "call mom"))))
+    monkeypatch.setattr(media, "whisper_client", lambda: _speech(lambda **kw: "call mom"))
     monkeypatch.setattr(media, "_media_seconds", lambda path: 90.0)
     assert await media.transcribe_audio(str(audio), user_id="42") == "call mom"
 
@@ -135,7 +139,7 @@ async def test_a_transcription_costs_its_minutes(tracker, monkeypatch, tmp_path)
     assert await media.transcribe_audio(str(audio), user_id="42") == "call mom"  # 480 kB at 64 kbit/s: 60 s
     assert await media.transcribe_audio(str(audio)) == "call mom"
     assert [(user_id, row["model"]) for user_id, row in tracker.rows] == [("42", media.WHISPER_MODEL)] * 2
-    assert [row["cost_usd"] for _, row in tracker.rows] == pytest.approx([1.5 * media.WHISPER_USD_PER_MINUTE, 1.0 * media.WHISPER_USD_PER_MINUTE])
+    assert [row["cost_usd"] for _, row in tracker.rows] == pytest.approx([1.5 * 0.0045, 1.0 * 0.0045])
 
 
 async def test_a_spoken_answer_costs_its_characters(tracker, monkeypatch):
@@ -180,7 +184,7 @@ async def stop_midway(tracker, started, answered, call, cleanup=lambda: None):
 
 
 async def test_a_stopped_transcription_is_paid_for(tracker, monkeypatch, tmp_path):
-    """Its file is removed the moment the message is stopped, while Whisper still works on it."""
+    """Its file is removed the moment the message is stopped, while the model still works on it."""
     monkeypatch.chdir(tmp_path)
     voice = Path("voice.mp3")
     voice.write_bytes(b"x" * 8_000 * 60)  # no real MP3: a minute by its size
@@ -191,10 +195,9 @@ async def test_a_stopped_transcription_is_paid_for(tracker, monkeypatch, tmp_pat
         answered.wait(5)
         return "words"
 
-    client = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create)))
-    monkeypatch.setattr(media, "whisper_client", lambda: client)
+    monkeypatch.setattr(media, "whisper_client", lambda: _speech(create))
     row = await stop_midway(tracker, started, answered, media.transcribe_audio(str(voice), user_id="42"), voice.unlink)
-    assert row == ("42", media.WHISPER_MODEL, pytest.approx(media.WHISPER_USD_PER_MINUTE))
+    assert row == ("42", media.WHISPER_MODEL, pytest.approx(0.0045))
 
 
 @pytest.mark.parametrize("ask, model", [
