@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import time
 
 from aiogram import Bot, Dispatcher
@@ -125,6 +126,8 @@ async def start_sandbox_sessions(bot: Bot) -> None:
 
 async def on_shutdown(bot: Bot) -> None:
     logger.info("Shutting down: cancelling background tasks and queued jobs")
+    if research := sys.modules.get("agents.perplexity"):  # loaded with the agents, which this package never imports
+        research.shutdown()  # first: its threads have until the container is killed to cancel their paid runs
     for task in runtime.background_tasks:
         task.cancel()
     if runtime.background_tasks:

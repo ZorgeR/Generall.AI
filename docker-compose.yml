@@ -35,6 +35,7 @@ services:
       - TELEGRAM_LOCAL_API_URL=${TELEGRAM_LOCAL_API_URL:-http://localhost:8081}
       - STREAMING_ENABLED=${STREAMING_ENABLED:-false}
     restart: always
+    stop_grace_period: 30s # cancelling paid research runs, saving browser logins (Docker's default is 10s)
     privileged: true
     network_mode: host
     depends_on:

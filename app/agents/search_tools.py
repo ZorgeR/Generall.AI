@@ -1,17 +1,19 @@
 from typing import List, Dict, Any, Union
 from tavily import TavilyClient
-import requests
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 import re
 import json
-from models import PERPLEXITY_MODEL, PERPLEXITY_MODELS, PERPLEXITY_REASONING_MODEL, PERPLEXITY_USD_PER_CALL, TAVILY_USD_PER_CREDIT
+from models import PERPLEXITY_EFFORT, PERPLEXITY_EFFORTS, PERPLEXITY_HOLD_USD, TAVILY_USD_PER_CREDIT, perplexity_effort
+from agents import perplexity
 from agents.paths import regular_files
 from bot.spend import paid_request
 from agents.transcript import is_context_block, is_tool_result_message, message_text
 
-PERPLEXITY_TIMEOUT = (10, 300)  # seconds; without one a dead connection keeps its thread and its money for good
+# What deep_research adds to the question; the defaults ("copilot", "analysis") add nothing.
+RESEARCH_MODES = {"concise": "Keep the answer short and precise.", "academic": "Answer like an academic review: rely on peer-reviewed and primary sources, and cite them."}
+RESEARCH_FOCUS = {"writing": "Focus on material for writing about it.", "math": "Focus on the mathematics.", "coding": "Focus on the code and its implementation."}
 MEMORY_SEARCH_MAX_RESULTS = 20
 MEMORY_SEARCH_SNIPPET = 120  # characters kept on each side of a match
 _ALTERNATIVES_RE = re.compile(r"\s+\|\s+")  # "lisbon | lisboa": any alternative matches
@@ -23,7 +25,6 @@ class SearchTools:
     def __init__(self, user_id: str = None):
         self.client = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
         self.perplexity_api_key = os.getenv("PERPLEXITY_API_KEY")
-        self.perplexity_url = "https://api.perplexity.ai/chat/completions"
         self.base_path = Path("./data") / str(user_id) # Base path for memory files
         self.user_id = user_id  # Store user_id as instance variable
         self.trace = None  # agents.trace.ToolTrace of the turn, set by ChainOfThoughtAgent
@@ -144,7 +145,11 @@ class SearchTools:
             },
             {
                 "name": "deep_research",
-                "description": "Perform in-depth research using Perplexity AI. Best for complex topics requiring detailed analysis.",
+                "description": (
+                    "Research a question on the web with Perplexity: it searches and reads by itself and returns a written "
+                    "answer with its sources. Best for complex topics that need several sources; use search_web for a simple "
+                    "lookup. A higher effort takes longer (high: minutes) and costs more."
+                ),
                 "input_schema": {
                     "type": "object",
                     "properties": {
@@ -152,11 +157,11 @@ class SearchTools:
                             "type": "string",
                             "description": "The research question or topic to analyze"
                         },
-                        "model": {
+                        "effort": {
                             "type": "string",
-                            "description": "Model to use for research: sonar-reasoning-pro (step by step reasoning, slower but more thorough), sonar-pro (faster advanced research, but without step by step reasoning), sonar (faster, cheaper, but for most basic research)",
-                            "enum": list(PERPLEXITY_MODELS),
-                            "default": PERPLEXITY_MODEL
+                            "description": "fast (one search, a quick answer), low (a few searches), medium (several rounds of searching and reasoning), high (a thorough report from many sources, minutes and several times the price; only when the user wants that depth)",
+                            "enum": list(PERPLEXITY_EFFORTS),
+                            "default": PERPLEXITY_EFFORT
                         },
                         "mode": {
                             "type": "string",
@@ -202,7 +207,7 @@ class SearchTools:
         elif tool_name == "deep_research":
             return self.deep_research(
                 query=tool_args["query"],
-                model=tool_args.get("model", PERPLEXITY_MODEL),
+                effort=perplexity_effort(tool_args),
                 mode=tool_args.get("mode", "copilot"),
                 focus=tool_args.get("focus", "analysis")
             )
@@ -430,106 +435,31 @@ class SearchTools:
                     hits.append(hit)
         return hits
 
-    def deep_research(
-        self,
-        query: str,
-        model: str = PERPLEXITY_MODEL,
-        mode: str = "copilot",
-        focus: str = "analysis"
-    ) -> str:
-        """Perform in-depth research using Perplexity AI
-        
-        Args:
-            query (str): The research question or topic to analyze
-            model (str): Model to use - 'sonar-reasoning-pro' (step by step reasoning) or 'sonar-pro' (faster research)
-            mode (str): Research mode - 'concise', 'copilot', or 'academic'
-            focus (str): Focus area - 'writing', 'analysis', 'math', 'coding'
-            
-        Returns:
-            str: Formatted research results including analysis and sources
-        """
-        try:
-            # Configure system prompt based on mode and focus
-            system_prompt = f"You are an AI assistant specialized in {focus}. "
-            if mode == "academic":
-                system_prompt += "Provide detailed academic analysis with citations."
-            elif mode == "concise":
-                system_prompt += "Be precise and concise."
-            elif mode == "copilot":
-                system_prompt += "Help guide the research process with relevant insights."
-
-            # Add reasoning instruction for sonar-reasoning-pro
-            if model == PERPLEXITY_REASONING_MODEL:
-                system_prompt += " Break down your analysis into clear steps, showing your reasoning process."
-
-            # Prepare the API request payload
-            payload = {
-                "model": model,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": system_prompt
-                    },
-                    {
-                        "role": "user",
-                        "content": query
-                    }
-                ],
-                "max_tokens": 4000 if model == PERPLEXITY_REASONING_MODEL else 2000,  # More tokens for reasoning model
-                "temperature": 0.7,
-                "top_p": 0.9,
-                "return_images": False,
-                "return_related_questions": True,
-                "stream": False
-            }
-
-            # Set up headers with API key
-            headers = {
-                "Authorization": f"Bearer {self.perplexity_api_key}",
-                "Content-Type": "application/json"
-            }
-
-            # Make the API request
-            with paid_request():
-                response = requests.post(
-                    self.perplexity_url,
-                    json=payload,
-                    headers=headers,
-                    timeout=PERPLEXITY_TIMEOUT,
-                )
-
-                # Check if request was successful
-                response.raise_for_status()
-                result = response.json()
-                usage = result.get("usage") or {}
-                cost = usage.get("cost")
-                cost = cost.get("total_cost") if isinstance(cost, dict) else None
-                self._count(model, usage, float(cost) if isinstance(cost, (int, float)) else PERPLEXITY_USD_PER_CALL)
-
-            # Format the results
-            formatted_results = []
-            
-            # Add model info
-            formatted_results.append(f"Model: {model}")
-            
-            # Add the main analysis
-            if "choices" in result and result["choices"]:
-                main_response = result["choices"][0]["message"]["content"]
-                formatted_results.append(f"\nAnalysis:\n{main_response}\n")
-            
-            # Add related questions if available
-            if result.get("related_questions"):
-                formatted_results.append("\nRelated Questions:")
-                for question in result["related_questions"]:
-                    formatted_results.append(f"- {question}")
-            
-            # Add any additional metadata
-            if "usage" in result:
-                formatted_results.append("\nUsage Information:")
-                for key, value in result["usage"].items():
-                    formatted_results.append(f"- {key}: {value}")
-            
-            return "\n\n".join(formatted_results)
-            
-        except Exception as e:
-            return f"Error performing deep research: {str(e)}. Parameters sent: {payload}" 
+    def deep_research(self, query: str, effort: str = PERPLEXITY_EFFORT, mode: str = "copilot", focus: str = "analysis") -> str:
+        """One research run on Perplexity's Agent API: the sources, then the answer (a long result is cut at
+        its end, and an answer without its sources is worth less than one without its last lines)."""
+        question = "\n\n".join(filter(None, (query, RESEARCH_MODES.get(mode), RESEARCH_FOCUS.get(focus))))
+        name = f"perplexity/{effort}"
+        with paid_request():
+            try:
+                result = perplexity.run(self.perplexity_api_key, effort, question)
+            except perplexity.PerplexityError as e:
+                if e.billed:
+                    self._count(name, {}, PERPLEXITY_HOLD_USD[effort])
+                return f"Error performing deep research: {e}"
+            cost, usage = perplexity.cost_usd(result), result.get("usage")
+            if cost is None and (result.get("status") != "failed" or result.get("given_up")):
+                cost = PERPLEXITY_HOLD_USD[effort]  # it worked and does not say for how much
+            if cost is not None:
+                self._count(name, usage if isinstance(usage, dict) else {}, cost)
+        text, problem = perplexity.answer(result), perplexity.failure(result)
+        if not text:
+            return f"Error performing deep research: {problem or 'the answer is empty'}"
+        parts = [f"Research by Perplexity (effort: {effort})"]
+        if problem:
+            parts.append(f"Note: the answer is not complete: {problem}")
+        pages = perplexity.sources(result, text)
+        parts.append("Sources:\n" + "\n".join(pages) if pages else
+                     "Note: Perplexity named no sources for this answer, so markers such as [web:1] in it lead nowhere.")
+        parts.append("Answer:\n" + text)
+        return "\n\n".join(parts)

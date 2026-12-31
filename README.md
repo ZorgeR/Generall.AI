@@ -714,7 +714,7 @@ The application is configured via environment variables in the `.env` file. Key 
 - `GOOGLE_API_KEY`: API key for Gemini AI models
 - `OPENAI_API_KEY_WHISPER`: API key for OpenAI Whisper (voice transcription)
 - `TAVILY_API_KEY`: API key for Tavily search integration
-- `PERPLEXITY_API_KEY`: API key for Perplexity search integration
+- `PERPLEXITY_API_KEY`: API key for Perplexity (deep research, on its Agent API)
 - `ELEVENLABS_API_KEY`: API key for ElevenLabs voice synthesis
 
 ### 🤖 Telegram Configuration
@@ -754,7 +754,7 @@ parentheses; see the commented block in `.env.example`):
   `TTS_MODEL` (`eleven_multilingual_v2`).
 - `GPT_IMAGE_MODEL`, `GPT_IMAGE_MODEL_FAST`, `GEMINI_IMAGE_MODEL_FLASH` (`gemini-nano-banana-3`),
   `GEMINI_IMAGE_MODEL_PRO` (`gemini-3-pro-image`), `GEMINI_LAYER_MODEL` (`gemini-nano-banana-3`: layers and
-  cut-outs), `VEO_MODEL`, `PERPLEXITY_MODEL`: image, video and deep-research models.
+  cut-outs), `VEO_MODEL`: image and video models; `PERPLEXITY_EFFORT` (fast, low, medium, high): how deep research works by default.
 
 ### ⚙️ Concurrency
 

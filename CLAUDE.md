@@ -56,7 +56,8 @@ injection at tool boundaries and the background watcher in the agent loop; `test
 workspace, send / update / list, widget queries becoming agent turns, the dispatcher middleware), bonus actions and limit
 resets (`test_limit_grants.py`: the quota on a real SQLite file, the paced sender with 429s / blocked users / restarts, the
 admin's form, the user's side), spending limits (`test_spend.py`: budgets, holds, prices; `test_budget_stop.py`: the
-agent core; `test_budget_ui.py`: /usage, /stats, requests to the admin, alerts; `test_paused_tasks.py`), links in
+agent core; `test_budget_ui.py`: /usage, /stats, requests to the admin, alerts; `test_paused_tasks.py`),
+deep research (`test_deep_research.py`: the client against a small server that speaks the Agent API), links in
 workspaces (`test_safe_files.py`, `test_data_guard.py`, `test_workspace_*.py`, `test_media_ffmpeg.py`,
 `test_agent_memory_files.py`; `test_workspace_guard.py` reads the source and fails on a plain file call), downloads
 (`test_safe_fetch.py`), what logs and deploys may say (`test_content_log.py`, `test_private_logs.py`,
@@ -180,7 +181,8 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
     spend.py                spending limits in USD: status(user_id, unattended=) → Spend (user / day budget, blocked_by), TurnSpend
                             (one running turn: exhausted() before each further model call, hold() → Hold before an expensive tool,
                             close() right before its usage is stored), exhausted() / hold() for a user without a turn,
-                            paid_request() (around a provider's call in its worker thread), pending(), record() (a paid
+                            paid_request() (around a provider's call in its worker thread), abandoned() (there: is that call over
+                            already?), pending(), record() (a paid
                             call outside the agent loop), due_alert(); see "Spending limits"
     limits.py               get_quota(user_id, unattended=) → Quota (used, limit, bonus_left, tickets, spent_usd, budget_usd,
                             blocked_by "budget" | "actions" | "total" | None in that order, frees_at, allowed, can_reset), admit()
@@ -304,6 +306,9 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             result_preview / cap_blocks (list results), estimate_block_tokens
     file_ops.py             FileOperations: files under data/<uid>/, downloads (download_webpage = trafilatura main
                             content, BeautifulSoup fallback), S3, zip, send file
+    perplexity.py           Perplexity's Agent API for deep_research (sync, raw HTTP): run(api_key, effort, question) starts a
+                            background run, polls it and cancels one it gives up; answer / sources / cost_usd / failure read the
+                            response object
     search_tools.py         SearchTools: Tavily search, Perplexity deep_research, memory_search (host: conversation
                             files, profile.md and the transcript text view)
     vision_tools.py         VisionTools: view_image (image block + dimensions), describe_image (second opinion, Claude or
@@ -605,7 +610,8 @@ Deployment facts that are easy to get wrong:
    command menu (`register_commands` → `set_my_commands(bot_commands())`; a refusal by an old local Bot API
    server is only logged), probes the Bot API server for widgets (`widgets.probe`, ≤ 10 s, never raises: without
    them the widget tools are not offered) and gives `oauth_web` the bot's username (the sign-in page's `tg://resolve` link);
-   `on_shutdown` cancels the `runtime.background_tasks` (reminders loop, reaper, the endpoint, …), then
+   `on_shutdown` tells running deep research to cancel itself (`agents.perplexity.shutdown`), cancels the
+   `runtime.background_tasks` (reminders loop, reaper, the endpoint, …), then
    `oauth_flow.shutdown()` cancels the sign-ins still waiting for a browser (nothing announced), then
    `background.shutdown()` cancels every user's background tool calls (nothing announced; up to `SHUTDOWN_GRACE`
    3 s for them to end; from then on `can_adopt()` is False and a task handed to `adopt` is cancelled, so a turn
@@ -744,7 +750,7 @@ execution between host and sandbox.
   /cancel never cuts the first one's cleanup.
 - Cancellation is cooperative: handlers catch `CancelledError`, edit their status message to
   "🛑 Stopped." and re-raise. A tool call already inside a worker thread (Docker, HTTP) cannot be
-  interrupted; the turn ends when the thread returns. Sandbox containers keep running until their own
+  interrupted; the turn ends when the thread returns (a deep research run looks for itself, `spend.abandoned`). Sandbox containers keep running until their own
   timeout. In a live turn a watched call that was not handed over is cancelled with the turn (`_watch_call`
   cancels its task; a worker thread under it still runs to its end); a handed-over one is the host's.
 - Isolation is real only because blocking work is off the event loop: `AgentAnthropic.execute_tool`
@@ -1192,7 +1198,7 @@ Bot API server below 10.4 no widget tools: 43 at the least):
 |---|---|---|
 | FileOperations | `list_files`, `create_file`, `read_file`, `download_file`, `download_webpage` (readable main content: `trafilatura.extract(include_tables=True)`, lazy import cached in `file_ops._TRAFILATURA`, BeautifulSoup page text when trafilatura is missing, raises or finds < `MIN_EXTRACTED_CHARS` 200 chars), `upload_to_s3`, `create_zip_archive`, `send_file_path_to_user_via_telegram` | bot process, paths resolved under `data/<uid>/` by `agents/paths.resolve_under` (escapes refused) and opened through `safe_files`; downloads through `safe_fetch` (public addresses only; files ≤ 200 MB in 10 min, pages ≤ 10 MB in 2 min; the default name is the URL's path without the query, `-2`, `-3` appended when the URL has a query and the name is taken; a failed download leaves an older file of that name alone); `read_file` ≤ 10 MB; `list_files` names a link as `<name> (link)` and never enters it; the names download_file / download_webpage(save_to_file) / create_zip_archive write keep only their base name (`FileOperations._download_target` → `downloads/<name>`, so a link planted in downloads/ that points outside is refused) |
 | FileOperations | `create_directory`, `delete_file` | the user's sandbox session (`run_command`), paths relative to `data/<uid>` |
-| SearchTools | `search_web` (Tavily), `deep_research` (Perplexity `sonar*`) | bot process, worker thread |
+| SearchTools | `search_web` (Tavily), `deep_research` (query, effort fast\|low\|medium\|high, mode, focus; an old `model="sonar…"` argument is still mapped): Perplexity's Agent API; the result is the sources first (a long result is cut at its end), then the answer, whose markers (`[1]`, `[web:1]`) the source lines carry | bot process, worker thread (a run ≤ `perplexity.RUN_TIMEOUT` 15 min, then cancelled) |
 | SearchTools | `memory_search` (query with `" | "` alternatives, case_sensitive, max_results 1..100 default 20): substring search over `conversations/*.json` (summary, topic, question, response), `profile.md` (field = section) and the text view of `transcripts/*.json` (user/assistant text only: no context blocks, tool results, thinking or media); JSON array of `{source, timestamp, topic, field, snippet}` newest first, or "No matches for …" | bot process, worker thread (reads every conversation file and transcript on each call through `agents.paths.regular_files`: a symlinked folder or file, or a FIFO, is skipped, because data/<uid> is the sandbox's workspace) |
 | CodeTools | `execute_python` (+`network_enabled`, ignored in the session: it always has filtered internet) | the user's sandbox session |
 | TerminalTools | `run_command` (bash syntax works), `run_shell_script` (+`network_enabled`, ignored in the session), `install_package` (package_name, manager apt\|pip; persisted and reinstalled at every session start) | the user's sandbox session (a one-off container when none can start) |
@@ -1632,7 +1638,7 @@ Memory semantics worth knowing before touching `ChainOfThoughtAgent.generate_res
   into image output (`IMAGE_TOKEN_PRICES`) and text output, thinking tokens included (`IMAGE_TEXT_OUTPUT_PRICES`).
   The fast-model calls around the loop (classifier, quick answer, topic, summary, prune summaries:
   `ChainOfThoughtAgent._count_fast_call`), the judge, Tavily (model name `tavily`, `TAVILY_USD_PER_CREDIT`) and
-  Perplexity (`usage.cost.total_cost`, else `PERPLEXITY_USD_PER_CALL`) are in the trace too. Whisper, TTS and the
+  Perplexity (`usage.cost.total_cost`, else `PERPLEXITY_HOLD_USD` of its effort) are in the trace too. Whisper, TTS and the
   Claude descriptions of `bot/media.py` are recorded with `bot.spend.record` (a row of their own). Not counted:
   embeddings, SMS, S3, the server. Every new paid call must be recorded one of these ways, or the dollar budgets
   (see "Spending limits") do not see it; a model without a price counts as $0 (`models.unpriced_models()`, a
@@ -1733,7 +1739,7 @@ reasoning models and `{}` for anything else. No other file holds a model literal
 | Picture layers and cut-outs | `gemini-nano-banana-3` (`GEMINI_LAYER_MODEL`) on the Gemini API, v1beta (`genai_client`: google-genai 3.x defaults the Gemini API to v1, which lacks the fields), `GOOGLE_API_KEY`; needs `google-genai>=3.8.0` (`ImageConfig.background` / `task`, `Part.image_metadata`) | `split_image_layers`: `response_modalities` TEXT + IMAGE, `ThinkingConfig(thinking_level)`, `ImageConfig(background="AUTO", aspect_ratio, image_size)`, `HttpOptions(timeout=LAYER_TIMEOUT_MS)` 600 s; `cut_out_objects`: `ImageConfig(background="TRANSPARENT", image_size)`; prompts `layer_prompt` / `cutout_prompt` follow Google's guide; `no_image_reason` (block reason, finish reason, model text) and `nano_banana_hint` (old SDK, 404 → `GEMINI_LAYER_MODEL`, timeout) explain failures | `agents/image_tools.py` |
 | Animated GIFs | `models.ANIMATION_BACKENDS`: `auto`/`best` → `gpt-image-2.6-sunburst` (`GPT_ANIMATION_MODEL`), `fast` → `gpt-image-2.6-flare` (`GPT_ANIMATION_MODEL_FAST`); their own pair so the still models can be rolled back to 2.5 without losing GIFs. Needs the account's GIF preview access per model | `output_format=gif`, `frame_count` 2-16 (`GIF_FRAMES_*`), `frame_duration_ms` 20-2000 (`GIF_FRAME_MS_*`), n=1, size from `gif_pixel_size` (refused → `auto` once); `images.generate`, or `images.edit` to animate a picture; no streaming, masks or compression. `edit_animation` redraws one frame through the still model (`IMAGE_BACKENDS`, png) | `agents/image_tools.py`, `agents/animation.py` |
 | Video | `veo-3.1-generate-001` (GA, `VEO_MODEL`; also `veo-3.1-fast-generate-001`) for all five tools, on **Google Cloud's Gemini Enterprise Agent Platform** (formerly Vertex AI: `aiplatform.googleapis.com`, `genai.Client(vertexai=True, …)`): with `GOOGLE_VERTEX_CREDENTIALS` (a service-account key, one-line JSON or base64; project from the key or `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` default us-central1) or `GOOGLE_VERTEX_API_KEY` + `GOOGLE_CLOUD_PROJECT` (an API key restricted to the Agent Platform API and bound to a service account; without a project it runs in express mode, which Veo refuses with `RESOURCE_PROJECT_INVALID`). Every Veo id on the Gemini API (`generativelanguage.googleapis.com`, `GOOGLE_API_KEY`) was shut down on 2026-10-22 (404 at once); Gemini Omni Flash there would need the Interactions API. Without Agent Platform credentials `VIDEO_TOOLS=auto` keeps the tools out of the list and `generate_animation`'s description tells the agent video is not available | `generate_audio` (`VEO_GENERATE_AUDIO`, true: Agent Platform only) | `agents/video_tools.py` |
-| Web search / research | Tavily; Perplexity `sonar` default (`PERPLEXITY_MODEL`), enum `PERPLEXITY_MODELS` = sonar-reasoning-pro / sonar-pro / sonar, via raw HTTP | Perplexity payload keeps its own `temperature`/`max_tokens` | `agents/search_tools.py` |
+| Web search / research | Tavily; Perplexity's Agent API (`POST /v1/agent`; Sonar Chat Completions ended on 2026-09-27) by effort level: `medium` default (`PERPLEXITY_EFFORT`), `PERPLEXITY_EFFORTS` = fast / low / medium / high, via raw HTTP. `PERPLEXITY_VERSIONS` pins `high` to `high@2026-11-11.0`: the newer ones search from programs ("Code Mode"), cite `[web:3]` and do not say which page that is | `effort`, `input`, `background: true`; the level brings its model, tools, steps and instructions (sending `instructions` would replace those, so `mode` / `focus` are a sentence in the question) | `agents/perplexity.py`, `agents/search_tools.py` |
 | TTS | ElevenLabs `eleven_multilingual_v2` (`TTS_MODEL`), voices in `app/voice/voices.json` | none | `bot/media.py`, `agents/user_interactions.py` |
 | SMS | Twilio | `agents/sms_tools.py` |
 | Object storage | boto3 S3-compatible, presigned URL 1 h | `agents/file_ops.py` |
@@ -1779,7 +1785,7 @@ SearchTools and the embeddings `OpenAI` are per instance; ElevenLabs is per call
 | `THREAD_POOL_SIZE` (32, min 8) | bot/app | size of the default executor used by `asyncio.to_thread` |
 | `WORKSPACE_ROOT` | secure_container | host path of the checkout (see Running); set in compose, not `.env.example` |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENAI_API_KEY_WHISPER`, `GOOGLE_API_KEY`, `TAVILY_API_KEY`, `PERPLEXITY_API_KEY`, `ELEVENLABS_API_KEY` | various | see models table; `OPENAI_API_KEY` and `GOOGLE_API_KEY` needed to import `agents.main` |
-| `ANTHROPIC_MODEL`, `ANTHROPIC_EFFORT`, `ANTHROPIC_MODEL_FAST`, `OPENAI_MODEL`, `VIDEO_FRAMES_MODEL`, `OPENAI_REASONING_EFFORT`, `WHISPER_MODEL`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSION`, `GEMINI_IMAGE_MODEL_FLASH`, `GEMINI_IMAGE_MODEL_PRO`, `GEMINI_LAYER_MODEL`, `GPT_IMAGE_MODEL`, `GPT_IMAGE_MODEL_FAST`, `GPT_ANIMATION_MODEL`, `GPT_ANIMATION_MODEL_FAST`, `VEO_MODEL`, `PERPLEXITY_MODEL`, `TTS_MODEL` | `models` | optional overrides of the model defaults (blank = default), read once at import; see "Models and external services" and `.env.example` |
+| `ANTHROPIC_MODEL`, `ANTHROPIC_EFFORT`, `ANTHROPIC_MODEL_FAST`, `OPENAI_MODEL`, `VIDEO_FRAMES_MODEL`, `OPENAI_REASONING_EFFORT`, `WHISPER_MODEL`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSION`, `GEMINI_IMAGE_MODEL_FLASH`, `GEMINI_IMAGE_MODEL_PRO`, `GEMINI_LAYER_MODEL`, `GPT_IMAGE_MODEL`, `GPT_IMAGE_MODEL_FAST`, `GPT_ANIMATION_MODEL`, `GPT_ANIMATION_MODEL_FAST`, `VEO_MODEL`, `PERPLEXITY_EFFORT` (or the old `PERPLEXITY_MODEL`: a sonar name is mapped), `TTS_MODEL` | `models` | optional overrides of the model defaults (blank = default), read once at import; see "Models and external services" and `.env.example` |
 | `VIDEO_TOOLS` (auto) | `models` (read once at import) | auto = the five video tools are listed when Agent Platform credentials are set (`models.VIDEO_BACKEND` "agent_platform"); `on` / `off` force it. Toggling it changes the tool list, so stored thinking is stripped once |
 | `GOOGLE_VERTEX_API_KEY`, `GOOGLE_VERTEX_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` (us-central1), `VEO_GENERATE_AUDIO` (true) | agents/video_tools (client at import), `models` | Veo on Google Cloud's Agent Platform: an API key restricted to the Agent Platform API AND `GOOGLE_CLOUD_PROJECT` (Veo needs the project-scoped address; the key must be bound to a service account), or a service-account key (JSON on one line or base64: the PROD `.env` renderer drops multi-line values; it wins over the API key; a broken one is logged and skipped). The Gemini API key (`GOOGLE_API_KEY`) does not reach Veo any more |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` | sms_tools | optional; tool returns an error string if unset |
@@ -2026,6 +2032,16 @@ name; a new temp dir needs its own `.gitignore` line).
   `models.request_options_for(self.model, …)` / `max_tokens_for`: in speed mode `self.model` is Haiku, which
   rejects `effort`/`thinking`, and a judge calling `anthropic_request_options` directly failed silently and
   accepted every answer. Never call `anthropic_request_options` with `self.model`.
+- Perplexity's Agent API: `GET /v1/agent/{id}` polls count against the same request limit as starts (1 per second on a
+  new account): `_request` waits a 429 out (it did nothing) and polls have a random part, or runs of the same moment stay
+  in step and are refused for good. `background: true` is refused with
+  a 400 for an organization with Zero Data Retention. All `search_results` items of a response share one numbering;
+  opened pages (`[page:1]`) carry no number, so they are listed without one. A pinned level version that is refused
+  (400 / 404 / 422) is asked again without the version. A background run goes on (and is billed) without us: a
+  connection lost after the request was sent counts the hold amount, a run that is given up is cancelled until that is
+  accepted, and `on_shutdown` calls `perplexity.shutdown()` first, so the worker threads cancel their runs before the
+  container is killed (`stop_grace_period` 30 s in docker-compose.yml). Stop, /cancel and `cancel_task` end a run too:
+  the thread sees that its call is over (`spend.abandoned`: the call's hold was released) at its next question.
 - `perplexity-*` system prompts contain hard-coded 2025 dates and "You are Perplexity" identity text;
   the `generall-ai-*` prompts say "20 previous messages" regardless of `dialog_history.size`.
 - Model-supplied paths go through `agents/paths.py:resolve_under` (file, image and video tools): it

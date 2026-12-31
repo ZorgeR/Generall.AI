@@ -412,21 +412,6 @@ def test_a_failed_search_costs_nothing(search):
     assert search.execute_tool("search_web", {"query": "q"}).startswith("Error") and search.trace.usage_by_model == {}
 
 
-@pytest.mark.parametrize("usage, cost", [
-    ({"prompt_tokens": 7, "completion_tokens": 9, "cost": {"total_cost": 0.0123}}, 0.0123),
-    ({"prompt_tokens": 7, "completion_tokens": 9}, models.PERPLEXITY_USD_PER_CALL),
-    (None, models.PERPLEXITY_USD_PER_CALL),
-])
-def test_deep_research_costs_what_the_provider_says(search, monkeypatch, usage, cost):
-    body = {"choices": [{"message": {"content": "found"}}]} | ({"usage": usage} if usage is not None else {})
-    waits = []
-    monkeypatch.setattr("agents.search_tools.requests.post", lambda *a, **kw: waits.append(kw["timeout"]) or SimpleNamespace(
-        raise_for_status=lambda: None, json=lambda: body))
-    assert "found" in search.execute_tool("deep_research", {"query": "q", "model": "sonar-pro"}) and waits == [(10, 300)]
-    bucket = search.trace.usage_by_model["sonar-pro"]
-    assert bucket["cost_usd"] == pytest.approx(cost) and bucket["output_tokens"] == (9 if usage else 0)
-
-
 async def test_searches_of_one_message_are_all_counted(search):
     """They run in worker threads and add to the same trace."""
     search.client = SimpleNamespace(search=lambda **kw: {"results": []})

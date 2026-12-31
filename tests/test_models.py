@@ -13,7 +13,7 @@ OVERRIDE_VARS = [
     "GEMINI_IMAGE_MODEL_FLASH", "GEMINI_IMAGE_MODEL_PRO", "GEMINI_LAYER_MODEL", "GPT_IMAGE_MODEL", "GPT_IMAGE_MODEL_FAST",
     "GPT_ANIMATION_MODEL", "GPT_ANIMATION_MODEL_FAST",
     "VEO_MODEL", "VIDEO_TOOLS", "VEO_GENERATE_AUDIO", "GOOGLE_VERTEX_API_KEY", "GOOGLE_VERTEX_CREDENTIALS",
-    "PERPLEXITY_MODEL", "TTS_MODEL",
+    "PERPLEXITY_EFFORT", "PERPLEXITY_MODEL", "TTS_MODEL",
 ]
 
 
@@ -55,9 +55,8 @@ def test_defaults(clean_models):
     assert m.VEO_MODEL == "veo-3.1-generate-001"  # GA on Google Cloud's Agent Platform
     assert m.VIDEO_BACKEND == "gemini" and m.VIDEO_TOOLS_ENABLED is False  # no Agent Platform credentials: no Veo
     assert m.VEO_GENERATE_AUDIO is True
-    assert m.PERPLEXITY_MODEL == "sonar"
-    assert m.PERPLEXITY_MODELS == ("sonar-reasoning-pro", "sonar-pro", "sonar")
-    assert m.PERPLEXITY_MODEL in m.PERPLEXITY_MODELS
+    assert m.PERPLEXITY_EFFORT == "medium" and m.PERPLEXITY_EFFORTS == ("fast", "low", "medium", "high")
+    assert set(m.PERPLEXITY_HOLD_USD) == set(m.PERPLEXITY_EFFORTS) >= set(m.PERPLEXITY_VERSIONS)
     assert m.TTS_MODEL == "eleven_multilingual_v2"
 
 
@@ -186,6 +185,19 @@ def test_video_tools_follow_the_agent_platform_credentials(clean_models, monkeyp
     assert importlib.reload(m).VIDEO_TOOLS_ENABLED is True  # forced on, whatever answers
 
 
+@pytest.mark.parametrize("env, effort", [
+    ({"PERPLEXITY_EFFORT": "High"}, "high"),
+    ({"PERPLEXITY_MODEL": "sonar-reasoning-pro"}, "low"),  # the old setting of a server that was not changed
+    ({"PERPLEXITY_EFFORT": "fast", "PERPLEXITY_MODEL": "sonar-pro"}, "fast"),
+    ({"PERPLEXITY_EFFORT": "xhigh"}, "medium"),
+    ({"PERPLEXITY_MODEL": "sonar-next"}, "medium"),
+])
+def test_the_research_effort_reads_the_old_model_setting_too(clean_models, monkeypatch, env, effort):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert importlib.reload(clean_models).PERPLEXITY_EFFORT == effort
+
+
 def test_every_default_model_has_a_price(monkeypatch):
     """The dollar budgets (bot/spend.py) see an unpriced model as free, so the defaults must all be priced."""
     monkeypatch.setattr(models, "VIDEO_TOOLS_ENABLED", True)
@@ -198,7 +210,8 @@ def test_every_default_model_has_a_price(monkeypatch):
     ("generate_image", {}, 0.20), ("generate_image", {"variants": "3"}, 0.60), ("generate_image", {"variants": 99}, 0.80),
     ("generate_story_images", {}, 0.40), ("generate_animation", {}, 0.20), ("edit_animation", {"reverse": True}, 0),
     ("split_image_layers", {"elements": list("abcde"), "size": "4K"}, 0.678), ("split_image_layers", {"layers": 4}, 0.20),
-    ("cut_out_objects", {"objects": ["a cat"], "size": "1K"}, 0.034), ("deep_research", {}, 0.10),
+    ("cut_out_objects", {"objects": ["a cat"], "size": "1K"}, 0.034), ("deep_research", {}, 0.15),
+    ("deep_research", {"effort": "high"}, 0.60), ("deep_research", {"model": "sonar"}, 0.01), ("deep_research", {"effort": ["x"]}, 0.15),
     ("read_file", {"path": "a"}, 0), ("no_such_tool", None, 0),
 ])
 def test_money_set_aside_for_a_call(tool, args, usd):

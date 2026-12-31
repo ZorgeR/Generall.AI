@@ -254,6 +254,12 @@ def paid_request() -> Iterator[None]:
         current._change(requests=-1)
 
 
+def abandoned() -> bool:
+    """Is the call this code runs for over already (Stop, /cancel, a failed turn)? Its worker thread goes on."""
+    current = _current.get()
+    return current is not None and current._over
+
+
 class TurnSpend:
     """The spending of one turn while it runs (``run_turn`` opens it, ``close`` before its usage is stored).
 

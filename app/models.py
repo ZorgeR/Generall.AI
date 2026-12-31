@@ -232,13 +232,30 @@ VIDEO_TOOLS_ENABLED = _VIDEO_TOOLS in ("1", "true", "yes", "on") or (_VIDEO_TOOL
 # with audio vs $0.20/s without at standard quality).
 VEO_GENERATE_AUDIO = _env("VEO_GENERATE_AUDIO", "true").strip().lower() in ("1", "true", "yes", "on")
 
+# Search (agents/search_tools.py) - deep_research on Perplexity's Agent API, which picks the
+# model, the tools and the number of steps by an effort level. The Sonar model names are gone
+# since 2026-09-27; Perplexity's migration guide replaces them like this. They are still read,
+# from the old PERPLEXITY_MODEL setting and from an agent that finds one in its transcript.
 # ---------------------------------------------------------------------------
-# Search (agents/search_tools.py) - Perplexity deep_research default; the tool
-# schema still offers the full PERPLEXITY_MODELS enum to the agent
-# ---------------------------------------------------------------------------
-PERPLEXITY_MODEL = _env("PERPLEXITY_MODEL", "sonar")
-PERPLEXITY_MODELS = ("sonar-reasoning-pro", "sonar-pro", "sonar")
-PERPLEXITY_REASONING_MODEL = "sonar-reasoning-pro"
+PERPLEXITY_EFFORTS = ("fast", "low", "medium", "high")  # xhigh and ultra exist too, for open-ended work of 300 steps
+_SONAR_EFFORTS = {"sonar": "fast", "sonar-pro": "fast", "sonar-reasoning": "low", "sonar-reasoning-pro": "low", "sonar-deep-research": "high"}
+# The released version of a level to ask for instead of its newest one. Since 2026-12-01 "high" searches from
+# programs, and its answer then cites [web:3] without saying which page that is; this version still says it.
+PERPLEXITY_VERSIONS = {"high": "high@2026-11-11.0"}
+
+
+def _known_effort(name) -> str | None:
+    name = str(name or "").strip().lower()
+    return name if name in PERPLEXITY_EFFORTS else _SONAR_EFFORTS.get(name)
+
+
+PERPLEXITY_EFFORT = _known_effort(_env("PERPLEXITY_EFFORT", "")) or _known_effort(_env("PERPLEXITY_MODEL", "")) or "medium"
+
+
+def perplexity_effort(args: dict | None = None) -> str:
+    """The effort level a ``deep_research`` call asks for, by its ``effort`` or an old ``model`` name."""
+    args = args if isinstance(args, dict) else {}
+    return _known_effort(args.get("effort")) or _known_effort(args.get("model")) or PERPLEXITY_EFFORT
 
 # ---------------------------------------------------------------------------
 # Text to speech (bot/media.py voice replies, agents/user_interactions.py)
@@ -504,8 +521,10 @@ def estimate_video_cost(model: str, seconds: float) -> float | None:
 WHISPER_USD_PER_MINUTE = 0.006
 TTS_USD_PER_1K_CHARS = 0.10  # ElevenLabs Multilingual v2, pay as you go
 TAVILY_USD_PER_CREDIT = 0.008  # a basic search is one credit, an advanced one two
-# Perplexity reports the price of each call (usage.cost.total_cost); this is used when it does not.
-PERPLEXITY_USD_PER_CALL = 0.05
+# What a deep_research run may cost, by effort: set aside before it starts, and counted when Perplexity
+# does not say what it cost (it does: usage.cost.total_cost). About four times the average of Perplexity's
+# own benchmark runs ($0.002, $0.012, $0.031 and $0.136).
+PERPLEXITY_HOLD_USD = {"fast": 0.01, "low": 0.05, "medium": 0.15, "high": 0.60}
 
 # What a single call of an expensive tool may cost, set aside before it starts: with less than
 # this left in the budget it is refused. The real cost is recorded afterwards.
@@ -546,7 +565,7 @@ def estimate_tool_cost(tool_name: str, tool_args: dict | None = None) -> float:
             return each * (_count(elements, 5, 5) + 1 if elements else _count(args.get("layers"), 4, 6))
         return each * _count(args.get("objects"), 1, 6)
     if tool_name == "deep_research":
-        return 2 * PERPLEXITY_USD_PER_CALL
+        return PERPLEXITY_HOLD_USD[perplexity_effort(args)]
     if tool_name == "send_voice_message":
         return len(str(args.get("text") or "")) / 1000 * TTS_USD_PER_1K_CHARS
     if tool_name == "run_subagent":
