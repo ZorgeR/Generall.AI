@@ -17,20 +17,19 @@ the creation message a topic message points at, which only fills a gap: after a 
 message still carries the OLD name. All methods are synchronous file I/O (callers use
 ``asyncio.to_thread``), serialized per user with a ``threading.Lock``. ``data/<uid>`` is the
 sandbox's workspace, so the file is read like ``profile.md`` (never through a link, at most
-``MAX_FILE_BYTES``), written through a fresh tmp file + ``os.replace``, and every name is cleaned
+``MAX_FILE_BYTES``), written through ``safe_files``, and every name is cleaned
 again on read: one line, at most ``MAX_NAME_CHARS``. A missing or corrupt file is never an error.
 """
 from __future__ import annotations
 
 import json
 import logging
-import os
-import tempfile
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+import safe_files
 from bot.profile import read_regular_text
 
 logger = logging.getLogger(__name__)
@@ -127,19 +126,8 @@ class TopicStore:
 
     def _write(self, user_id: str, topics: dict[str, dict]) -> None:
         path = self.path(user_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # A fresh tmp file (O_EXCL), never a fixed name the sandbox could have made a link; os.replace
-        # then swaps the name itself (bot/profile.py does the same).
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".topics.", suffix=".tmp")
-        try:
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o644)  # readable in the workspace, like profile.md
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"topics": topics}, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        safe_files.ensure_dir(path.parent, root=self.base_dir)
+        safe_files.write_json(path, {"topics": topics}, root=self.base_dir)
 
 
 topic_store = TopicStore()

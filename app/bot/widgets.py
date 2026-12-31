@@ -48,6 +48,8 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNotFound
 from aiogram.methods.base import TelegramMethod
 from aiogram.types import InlineKeyboardMarkup, Message, ReplyParameters
 
+import content_log
+
 logger = logging.getLogger(__name__)
 
 # ---- limits (docs/tgw-format.md of widget-sandbox; the server enforces them) -------------------
@@ -181,8 +183,8 @@ async def probe(bot: Any, timeout: float = PROBE_TIMEOUT) -> bool | None:
         if isinstance(e, TelegramBadRequest):
             logger.info("Widgets: the Bot API server knows sendWidget (Bot API 10.4); the widget tools are on")
             return True
-        logger.warning("Could not tell whether the Bot API server supports widgets (%s: %s); the widget tools stay "
-                       "listed and the first call decides", type(e).__name__, e)
+        logger.warning("Could not tell whether the Bot API server supports widgets (%s); the widget tools stay "
+                       "listed and the first call decides", content_log.error(e))
         return None
     return True
 
@@ -375,7 +377,7 @@ def _read(user_id: str) -> dict:
     except FileNotFoundError:
         return {"next": 1, "widgets": []}
     except OSError as e:
-        logger.error("Could not read the widgets of %s: %s", user_id, e)
+        logger.error("Could not read the widgets of %s: %s", user_id, content_log.error(e))
         return {"next": 1, "widgets": []}
     try:
         with os.fdopen(fd, "rb") as f:
@@ -386,7 +388,7 @@ def _read(user_id: str) -> dict:
             raise OSError("too large")
         data = json.loads(raw.decode("utf-8"))
     except Exception as e:  # noqa: BLE001 - a broken file must not break every turn
-        logger.error("Could not read the widgets of %s: %s", user_id, e)
+        logger.error("Could not read the widgets of %s: %s", user_id, content_log.error(e))
         return {"next": 1, "widgets": []}
     widgets = [w for w in (data.get("widgets") if isinstance(data, dict) else None) or [] if _valid(w)]
     nxt = data.get("next") if isinstance(data, dict) else None

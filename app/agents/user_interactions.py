@@ -7,10 +7,13 @@ from typing import Any, Dict
 
 from dotenv import load_dotenv
 
+import content_log
 from bot import timezones
+from bot.config import config
 from bot.settings import UserSettings
-from models import TTS_MODEL
-from reminders_store import WEEKDAY_NAMES, clean_weekdays, first_allowed_trigger, reminders_store
+from reminders_store import (
+    PERIOD_TYPES, WEEKDAY_NAMES, calculate_next_trigger, clean_weekdays, first_allowed_trigger, new_reminder_id, reminders_store,
+)
 from voice import VoiceManager
 
 load_dotenv()
@@ -60,7 +63,6 @@ class UserInteractions:
         # schedule_reminder of the same (concurrent) tool batch uses it
         self._zone_override: str | None = None
         self.voice_manager = VoiceManager()
-        self.elevenlabs_api_key = os.getenv("ELEVENLABS_API_KEY")
 
         self.tools_schema = [
             {
@@ -294,7 +296,7 @@ class UserInteractions:
             # Cancellation (/cancel, turn deadline) propagates: ask() marks the message and re-raises.
             answer = await questions.ask(self.sender, question, choices, timeout)
         except Exception as e:
-            logger.warning("ask_user_choice failed for %s: %s", self.user_id, e)
+            logger.warning("ask_user_choice failed for %s: %s", self.user_id, content_log.error(e))
             return f"Error: could not ask the user: {e}"
         if answer is None:
             return f"No answer within {timeout} seconds. Continue without it: take the safe default or ask in your final reply."
@@ -313,22 +315,13 @@ class UserInteractions:
 
     async def _send_voice_message(self, text: str) -> str:
         """Convert text to speech and send it as a voice message to the user"""
+        from bot.media import synthesize_speech  # loads audio libraries: only when it is used
+
         try:
             voice_id = self.voice_manager.get_user_voice(self.user_id)
-            api_key = self.elevenlabs_api_key
-
-            def _tts() -> bytes:
-                from elevenlabs.client import ElevenLabs
-
-                client = ElevenLabs(api_key=api_key)
-                stream = client.text_to_speech.convert(
-                    text=text,
-                    voice_id=voice_id,
-                    model_id=TTS_MODEL
-                )
-                return b"".join(stream)
-
-            audio = await asyncio.to_thread(_tts)
+            audio = await synthesize_speech(text, voice_id, user_id=self.user_id)
+            if not audio:
+                return "Error: the voice message could not be generated. Send the text as a message instead."
             await self.sender.send_voice(audio, caption="Voice message")
             return "Requested voice message has been successfully sent to user."
         except Exception as e:
@@ -351,7 +344,7 @@ class UserInteractions:
         try:
             return timezones.zone_of(UserSettings(self.user_id))
         except Exception as e:  # noqa: BLE001 - a settings read must not break a tool call
-            logger.warning("Could not read the time zone of %s: %s", self.user_id, e)
+            logger.warning("Could not read the time zone of %s: %s", self.user_id, content_log.error(e))
             return None
 
     async def _set_user_timezone(self, name: Any) -> str:
@@ -422,6 +415,15 @@ class UserInteractions:
 
             if reminder_datetime <= current_time:
                 return "Error: Reminder time must be in the future"
+            if is_periodic:
+                if period_type not in PERIOD_TYPES:
+                    return f"Error: period_type must be one of {', '.join(PERIOD_TYPES)}"
+                if isinstance(period_interval, bool) or not isinstance(period_interval, int) or period_interval < 1:
+                    return "Error: period_interval must be a whole number, 1 or more"
+                try:  # what the scheduler does after the first run
+                    calculate_next_trigger(reminder_datetime.isoformat(), period_type, period_interval, weekdays=days, tz=zone)
+                except (ValueError, OverflowError):
+                    return f"Error: every {period_interval} {period_type} is too far apart"
 
             reminder_data = {
                 "user_id": self.user_id,
@@ -433,13 +435,17 @@ class UserInteractions:
                 "created_at": current_time.isoformat(),
                 "is_periodic": bool(is_periodic),
                 "period_type": period_type if is_periodic else None,
-                "period_interval": int(period_interval) if is_periodic else None,
+                "period_interval": period_interval if is_periodic else None,
                 "weekdays": days,
                 "last_triggered": None,
                 "next_trigger": reminder_datetime.isoformat() if is_periodic else None,
                 "enabled": True,
             }
-            await reminders_store.add(self.user_id, reminder_data)
+            if not await self._add_reminder(reminder_data):
+                return (
+                    f"Error: not scheduled. The user already has {config.max_agent_tasks} scheduled agent tasks, the most there can be "
+                    "(switched-off ones count). Tell them, and that they can delete one in /reminders."
+                )
 
             formatted_time = timezones.format_local(reminder_datetime, zone)
             periodic_info = ""
@@ -457,6 +463,19 @@ class UserInteractions:
 
         except Exception as e:
             return f"Error scheduling reminder: {str(e)}"
+
+    async def _add_reminder(self, reminder: dict) -> bool:
+        """Store it, unless it is one agent task too many. Counted and added under the store's lock:
+        the calls of one message run at the same time."""
+
+        def _add(reminders: list[dict]) -> bool:
+            tasks = sum(r.get("type") == "agent" and r.get("status") in ("pending", "processing") for r in reminders)
+            if reminder["type"] == "agent" and 0 < config.max_agent_tasks <= tasks:
+                return False
+            reminders.append({"id": new_reminder_id(reminders), **reminder})
+            return True
+
+        return await reminders_store.update(self.user_id, _add)
 
     async def _send_file_to_user(self, file_content: str, filename: str, is_base64: bool = False) -> str:
         """Send a file to the user via Telegram"""

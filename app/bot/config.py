@@ -6,6 +6,7 @@ that). Values are never validated here so the module can be imported in tests;
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 
@@ -38,6 +39,16 @@ def _env_seconds(name: str, default: float) -> float:
         return default
 
 
+def _env_usd(name: str, default: float) -> float:
+    """An amount of dollars, ``$`` allowed; blank or not a number = ``default``, 0 or less = 0 (no limit)."""
+    value = (os.getenv(name) or "").strip().lstrip("$")
+    try:
+        amount = float(value) if value else default
+    except ValueError:
+        return default
+    return max(0.0, amount) if math.isfinite(amount) else default
+
+
 def _env_list(name: str) -> frozenset[str]:
     value = os.getenv(name) or ""
     return frozenset(item.strip() for item in value.split(",") if item.strip())
@@ -61,6 +72,10 @@ class Config:
     max_image_resolution_vision: int
     data_dir: str = "data"
     message_window_seconds: float = 1.5
+    # Spending limits in USD (estimates from models.py), 0 = none; see bot/spend.py
+    user_budget_usd: float = 25.0  # per user, rolling 30 days, unless the admin set another one
+    daily_budget_usd: float = 50.0  # everyone together, per UTC day
+    max_agent_tasks: int = 10  # scheduled agent tasks one user can have at a time, 0 = any number
 
     def validate(self) -> list[str]:
         """Return a list of fatal configuration problems (empty when fine)."""
@@ -92,6 +107,9 @@ def load_config() -> Config:
         elevenlabs_api_key=os.getenv("ELEVENLABS_API_KEY") or None,
         max_image_resolution_vision=_env_int("MAX_IMAGE_RESOLUTION_VISION", 1024) or 1024,
         message_window_seconds=_env_seconds("MESSAGE_WINDOW_SECONDS", 1.5),
+        user_budget_usd=_env_usd("USER_BUDGET_USD", 25.0),
+        daily_budget_usd=_env_usd("DAILY_BUDGET_USD", 50.0),
+        max_agent_tasks=max(0, _env_int("MAX_AGENT_TASKS", 10)),
     )
 
 

@@ -15,6 +15,7 @@ import reminders_store as rs
 from agents.user_interactions import UserInteractions
 from bot import timezones
 from bot.agent_runner import QUIET_MARKER, TurnResult
+from bot.limits import Quota
 from bot.queue import Job, JobContext, QueueManager
 from bot.settings import UserSettings
 from reminders_store import RemindersStore, calculate_next_trigger, first_allowed_trigger
@@ -30,7 +31,7 @@ def env(tmp_path, monkeypatch):
     store = RemindersStore(base_dir=tmp_path / "data")
     monkeypatch.setattr("agents.user_interactions.reminders_store", store)
     monkeypatch.setattr(jobs, "reminders_store", store)
-    monkeypatch.setattr(jobs, "check_user_limits", lambda uid: (True, 0, None))
+    monkeypatch.setattr(jobs, "admit", lambda uid, **kw: Quota(0, None))
     return store
 
 

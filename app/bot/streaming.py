@@ -29,6 +29,7 @@ from typing import Awaitable, Callable
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramNotFound
 
+import content_log
 from bot import rich as rich_render
 from bot.config import config
 from bot.turn_actions import strip_follow_ups_draft
@@ -101,7 +102,7 @@ def create_streaming_callback(
             if rich_render.is_unsupported_error(e):
                 rich_render.mark_unavailable(str(e))
             else:
-                logger.debug("Rich draft rejected, sending plain draft: %s", e)
+                logger.debug("Rich draft rejected, sending plain draft: %s", content_log.error(e))
             return False
 
     async def _flush() -> None:
@@ -115,7 +116,7 @@ def create_streaming_callback(
                 return
             await _send_plain(text, is_thinking)
         except Exception as e:  # noqa: BLE001 - drafts are best-effort
-            logger.debug("Draft update failed: %s", e)
+            logger.debug("Draft update failed: %s", content_log.error(e))
 
     async def _delayed_flush(delay: float) -> None:
         try:

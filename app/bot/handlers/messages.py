@@ -56,7 +56,7 @@ import asyncio
 import bisect
 import logging
 import os
-import shutil
+import traceback
 import uuid
 import weakref
 from dataclasses import dataclass, field
@@ -67,6 +67,8 @@ from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageGenerationStopped
 
+import content_log
+import safe_files
 from bot import background, inbox, media, questions
 from bot.agent_runner import THINKING, run_turn
 from bot.config import config
@@ -211,6 +213,12 @@ def _path_lock(path: str) -> asyncio.Lock:
     return lock
 
 
+def _log_failure(what: str, e: BaseException) -> None:
+    """An error with where it happened, but without the exception's own text: what ffmpeg, a parser
+    or an API says about a user's file or message can quote it."""
+    logger.error("%s: %s\n%s", what, content_log.error(e), "".join(traceback.format_tb(e.__traceback__)).rstrip())
+
+
 async def _no_progress(status_text: str | None = None, step: str | None = None) -> None:
     """Preparing for the running turn: no status message, no job to report to."""
     return None
@@ -259,7 +267,7 @@ async def _prepare_for_inbox(
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001
-        logger.exception("Could not prepare a %s for the running turn: %s", kind, e)
+        _log_failure(f"Could not prepare a {kind} for the running turn", e)
         return Prepared(prompt=None, kind=kind, label=label, error_text=error_text, reason=inbox.failure_reason(e))
     if prepared.ok and prepared.echo and echo is not None:
         try:
@@ -379,8 +387,17 @@ async def accept(
         )
         await _gather(bot, user_id, limit, thread_id, entry)
         return
-    job = Job(user_id=user_id, label=label, run=run, thread_id=thread_id, from_user=True, **({"seq": seq} if seq is not None else {}))
+    job = Job(
+        user_id=user_id, label=label, run=run, thread_id=thread_id, from_user=True, on_drop=partial(_drop_waiting, waiting),
+        **({"seq": seq} if seq is not None else {}),
+    )
     await submit(message, job)
+
+
+def _drop_waiting(waiting: Message | None) -> None:
+    """An album's queued job never ran (/cancel, no money left): its "waiting for images" line goes."""
+    if waiting is not None:
+        _tidy(delete_quietly(waiting))
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +589,10 @@ async def _close_window(key: tuple[str, int | None], window: _Window) -> None:
         )
         return
     if len(entries) == 1:
-        job = Job(user_id=window.user_id, label=first.label, run=first.run, thread_id=window.thread_id, from_user=True, seq=seq)
+        job = Job(
+            user_id=window.user_id, label=first.label, run=first.run, thread_id=window.thread_id, from_user=True, seq=seq,
+            on_drop=partial(_drop_waiting, first.waiting),
+        )
     else:
         job = Job(
             user_id=window.user_id, label=inbox.combined_label(len(entries)), thread_id=window.thread_id, from_user=True, seq=seq,
@@ -600,13 +620,18 @@ def _drop_window(window: _Window, notify: bool = True) -> int:
             e.future.cancel()
     leftovers = [e.waiting for e in window.entries if e.waiting is not None]
     if leftovers or (notify and window.status is not None):
-        task = asyncio.create_task(_tidy_dropped(window, leftovers, notify))
-        _tidying.add(task)
-        task.add_done_callback(_tidying.discard)
+        _tidy(_tidy_dropped(window, leftovers, notify))
     return len(window.entries)
 
 
 _tidying: set[asyncio.Task] = set()
+
+
+def _tidy(work: Coroutine[Any, Any, Any]) -> None:
+    """Clean up a dropped message's lines in the chat from code that must not wait for Telegram."""
+    task = asyncio.create_task(work)
+    _tidying.add(task)
+    task.add_done_callback(_tidying.discard)
 
 
 async def _tidy_dropped(window: _Window, waiting: list[Message], notify: bool) -> None:
@@ -843,9 +868,9 @@ async def prepare_voice(bot: Bot, message: Message, user_id: str) -> Prepared:
     temp_ogg = os.path.join(media.TEMP_AUDIO, f"voice_{uuid.uuid4()}.oga")
     temp_mp3 = os.path.join(media.TEMP_AUDIO, f"voice_{uuid.uuid4()}.mp3")
     try:
-        await bot.download(message.voice.file_id, destination=temp_ogg)
+        await bot.download(message.voice.file_id, destination=temp_ogg)  # trusted path: temp_audio/
         await media.convert_audio(temp_ogg, temp_mp3, "ogg")
-        transcription = await media.transcribe_audio(temp_mp3)
+        transcription = await media.transcribe_audio(temp_mp3, user_id=user_id)
     finally:
         media.remove_files([temp_ogg, temp_mp3])
     if not transcription:
@@ -880,7 +905,7 @@ async def _run_voice(bot: Bot, message: Message, user_id: str, limit: int | None
         await sender.edit_text(status, "🛑 Stopped.", markdown=False)
         raise
     except Exception as e:  # noqa: BLE001
-        logger.exception("Error processing voice message: %s", e)
+        _log_failure("Error processing voice message", e)
         await sender.edit_text(status, VOICE_ERROR)
 
 
@@ -914,9 +939,9 @@ async def prepare_video(bot: Bot, message: Message, user_id: str, progress: Prog
     screenshots: list[str] = []
     try:
         await progress(None, "downloading video")
-        await bot.download(video.file_id, destination=temp_video)
+        await bot.download(video.file_id, destination=temp_video)  # trusted path: temp_audio/
         saved_video = str(media.user_dir(user_id, "videos") / f"video_{uuid.uuid4()}.mp4")
-        await asyncio.to_thread(shutil.copy, temp_video, saved_video)
+        await asyncio.to_thread(safe_files.copy_in, temp_video, saved_video)
 
         await progress("🎬 *Extracting audio and analyzing frames...*", "transcribing video")
 
@@ -924,9 +949,9 @@ async def prepare_video(bot: Bot, message: Message, user_id: str, progress: Prog
             try:
                 await media.convert_audio(temp_video, temp_mp3, "mp4")
             except Exception as e:  # noqa: BLE001
-                logger.warning("No audio track or conversion failed: %s", e)
+                logger.warning("No audio track or conversion failed: %s", content_log.error(e))
                 return None
-            return await media.transcribe_audio(temp_mp3)
+            return await media.transcribe_audio(temp_mp3, user_id=user_id)
 
         transcription, screenshots = await asyncio.gather(extract_audio(), media.extract_video_screenshots(temp_video))
 
@@ -936,7 +961,7 @@ async def prepare_video(bot: Bot, message: Message, user_id: str, progress: Prog
             images_dir = media.user_dir(user_id, "images")
             for sp in screenshots:
                 dest = str(images_dir / f"video_frame_{uuid.uuid4()}.jpg")
-                await asyncio.to_thread(shutil.copy, sp, dest)
+                await asyncio.to_thread(safe_files.copy_in, sp, dest)
                 saved_frames.append(dest)
             await progress("🖼️ *Analyzing video frames...*", "describing frames")
             visual = await media.describe_video_screenshots(screenshots, transcription=(transcription or "") if is_video_note else "", caption=caption, user_id=user_id)
@@ -997,7 +1022,7 @@ async def _run_video(bot: Bot, message: Message, user_id: str, limit: int | None
         await sender.edit_text(status, "🛑 Stopped.", markdown=False)
         raise
     except Exception as e:  # noqa: BLE001
-        logger.exception("Error processing video message: %s", e)
+        _log_failure("Error processing video message", e)
         await sender.edit_text(status, VIDEO_ERROR)
 
 
@@ -1031,7 +1056,8 @@ async def prepare_audio(bot: Bot, message: Message, user_id: str) -> Prepared:
     file_name = os.path.basename(audio.file_name or f"audio_{uuid.uuid4()}.mp3")
     audio_path = str(media.user_dir(user_id, "audio") / file_name)
     async with _path_lock(audio_path):
-        await bot.download(audio.file_id, destination=audio_path)
+        with safe_files.open_write(audio_path) as f:
+            await bot.download(audio.file_id, destination=f)
     duration = f"{audio.duration // 60}m{audio.duration % 60}s" if audio.duration else "unknown"
     prompt = f"User sent an audio file.\nFile: {file_name}\nPath: {audio_path}\nDuration: {duration}"
     if audio.performer:
@@ -1063,7 +1089,7 @@ async def _run_audio(bot: Bot, message: Message, user_id: str, limit: int | None
         await sender.edit_text(status, "🛑 Stopped.", markdown=False)
         raise
     except Exception as e:  # noqa: BLE001
-        logger.exception("Error processing audio file: %s", e)
+        _log_failure("Error processing audio file", e)
         await sender.edit_text(status, AUDIO_ERROR)
 
 
@@ -1111,7 +1137,7 @@ async def prepare_images(
                     ext = ".jpg"
                 downloaded = os.path.join(media.TEMP_PHOTOS, f"photo_{uuid.uuid4()}{ext}")
                 temp_files.append(downloaded)
-                await bot.download(ref.file_id, destination=downloaded)
+                await bot.download(ref.file_id, destination=downloaded)  # trusted path: temp_photos/
                 stem = f"image_{uuid.uuid4()}"
                 permanent = str(images_dir / f"{stem}.jpg")
                 await asyncio.to_thread(media.prepare_downloaded_image_for_vision, downloaded, permanent)
@@ -1122,7 +1148,7 @@ async def prepare_images(
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
-                logger.error("Error processing photo %d: %s", i, e)
+                logger.error("Error processing photo %d: %s", i, content_log.error(e))
                 lines.append(f"Image {i}: could not be processed ({type(e).__name__})")
     finally:
         media.remove_files(temp_files)
@@ -1165,7 +1191,7 @@ async def _run_images(
         raise
     except Exception as e:  # noqa: BLE001
         trace_id = str(uuid.uuid4())
-        logger.exception("Error processing images (trace %s): %s", trace_id, e)
+        _log_failure(f"Error processing images (trace {trace_id})", e)
         await sender.edit_text(status, f"❌ An error occurred while processing the images. Trace ID: {trace_id}", markdown=False)
 
 
@@ -1275,7 +1301,7 @@ async def _describe_fallback(
     default = "Analyze this document and describe its contents in detail."
     question = default if caption is None else f"{default} When you are done, answer the following question: {caption}"
     await progress(f"🤖 *Analyzing {doc_type} content...*", None)
-    description = await media.describe_document(question, saved)
+    description = await media.describe_document(question, saved, user_id=user_id)
     _stats().track_describe_used(user_id, media.describe_type_for(ext))
     return (
         f"{caption or default}\n\nUser attached a {doc_type} document to this message.\nFile: {file_name}\nSaved to: {saved}\n"
@@ -1294,7 +1320,7 @@ async def _document_prompt(
         try:
             pages = await asyncio.to_thread(media.pdf_page_count, saved)
         except Exception as e:  # noqa: BLE001 - not a PDF pypdf can read
-            logger.warning("Could not read %s with pypdf: %s", saved, e)
+            logger.warning("Could not read a PDF of %s with pypdf: %s", user_id, content_log.error(e))
             pages = None
         if pages is not None and media.pdf_fits_as_block(saved, pages):
             text = (
@@ -1305,17 +1331,24 @@ async def _document_prompt(
         if pages is None:
             reason = "The PDF could not be attached directly (it could not be parsed as a PDF)."
         else:
-            size_mb = os.path.getsize(saved) / (1024 * 1024)
+            size_mb = safe_files.stat(saved).st_size / (1024 * 1024)
             reason = (
                 f"The PDF was too large to attach directly ({pages} pages, {size_mb:.1f} MB; the limits are "
                 f"{media.PDF_MAX_PAGES} pages and {media.PDF_MAX_BYTES // (1024 * 1024)} MB), so it was analyzed instead."
             )
         return await _describe_fallback(progress, user_id, ext, doc_type, file_name, saved, caption, reason), []
     if ext in media.TEXT_EXTENSIONS:
-        content = await asyncio.to_thread(media.extract_document_text, saved)
-        shown = _cap_document_text(content, TEXT_PROMPT_CAP, "use read_file for the rest")
+        size = safe_files.stat(saved).st_size
+        if size > safe_files.MAX_READ:
+            shown = await asyncio.to_thread(media.text_start, saved, TEXT_PROMPT_CAP)
+            shown += "\n…(truncated: the file is too large for read_file; use execute_python or run_command for the rest)"
+            length = f"{size / (1024 * 1024):.0f} MB"
+        else:
+            content = await asyncio.to_thread(media.extract_document_text, saved)
+            shown = _cap_document_text(content, TEXT_PROMPT_CAP, "use read_file for the rest")
+            length = f"{len(content)} characters"
         text = (
-            f"User sent a {doc_type} file: {file_name} ({len(content)} characters), saved at {saved}.{user_line}\n\n"
+            f"User sent a {doc_type} file: {file_name} ({length}), saved at {saved}.{user_line}\n\n"
             f"File content:\n<file_content>\n{shown}\n</file_content>"
         )
         return text, []
@@ -1323,7 +1356,7 @@ async def _document_prompt(
         try:
             extracted = await asyncio.to_thread(media.extract_document_text, saved)
         except Exception as e:  # noqa: BLE001
-            logger.warning("Could not extract text from %s: %s", saved, e)
+            logger.warning("Could not extract text from a %s of %s: %s", doc_type, user_id, content_log.error(e))
             extracted = None
         if extracted is not None and len(extracted) <= EXTRACTED_TEXT_CAP:
             text = (
@@ -1353,7 +1386,8 @@ async def prepare_document(bot: Bot, message: Message, user_id: str, progress: P
     await progress(None, "reading document")
     saved = str(media.user_dir(user_id, "documents") / file_name)
     async with _path_lock(saved):  # the same name sent twice meanwhile: one download (and read) at a time
-        await bot.download(message.document.file_id, destination=saved)
+        with safe_files.open_write(saved) as f:
+            await bot.download(message.document.file_id, destination=f)
         text, media_blocks = await _document_prompt(progress, user_id, ext, doc_type, file_name, saved, message.caption)
     kind = f"{doc_type} document"
     return Prepared(prompt=_prompt_with_reference(text, media_blocks, message, _bot_id(bot)), kind=kind, label=kind)
@@ -1378,7 +1412,7 @@ async def _run_document(bot: Bot, message: Message, user_id: str, limit: int | N
         raise
     except Exception as e:  # noqa: BLE001
         trace_id = str(uuid.uuid4())
-        logger.exception("Error processing document (trace %s): %s", trace_id, e)
+        _log_failure(f"Error processing document (trace {trace_id})", e)
         await sender.edit_text(status, f"❌ An error occurred while processing the document. Trace ID: {trace_id}", markdown=False)
 
 

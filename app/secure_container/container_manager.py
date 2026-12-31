@@ -10,6 +10,7 @@ import docker
 from docker.errors import DockerException, ImageNotFound, ContainerError
 import time
 
+import content_log
 from . import sessions
 
 # Cap on sandbox containers running at the same time across all users. Each container is
@@ -407,7 +408,8 @@ class ContainerManager:
         package_installation_prefix = ""
         packages = sessions.persisted_packages(user_dir) if replay_packages else {"apt": [], "pip": []}
         if packages["apt"] or packages["pip"]:
-            logger.info(f"Reinstalling saved packages for user {user_id} in a one-off container: {packages}")
+            logger.info(f"Reinstalling saved packages for user {user_id} in a one-off container: "
+                        f"{len(packages['apt'])} apt, {len(packages['pip'])} pip")
             # sessions.replay_script: apt via sudo, the best-effort pip install of python3-* apt
             # packages, then the pip list; it ends with `exit`, so it runs in a subshell and a failed
             # install does not stop the command after it
@@ -425,7 +427,7 @@ class ContainerManager:
         script_path = None
         try:
             # Run the container with the user directory mounted
-            logger.info(f"Running command in container {container_name}: {command}")
+            logger.info(f"Running command in container {container_name}: {content_log.show(command)}")
             
             # Network: none, the filtered sandbox network, or the default bridge (see _one_shot_network)
             network_kwargs = self._one_shot_network(network_enabled)
@@ -469,6 +471,7 @@ class ContainerManager:
                 remove=False,  # We'll remove it manually after getting logs
                 **network_kwargs,  # Network access based on parameter
                 cap_add=["SYS_PTRACE"] if "strace" in command_text else None,  # Add capabilities for strace if needed
+                cap_drop=list(sessions.CAP_DROP),
                 mem_limit=mem_limit or DEFAULT_MEM_LIMIT,  # Limit memory to prevent resource exhaustion
                 cpu_quota=100000,  # Limit CPU usage (100% of one CPU)
                 cpu_period=100000
@@ -485,14 +488,14 @@ class ContainerManager:
                 
                 return logs
             except Exception as e:
-                logger.error(f"Error waiting for container: {str(e)}")
+                logger.error(f"Error waiting for container: {content_log.error(e)}")
                 return f"Error executing command: {str(e)}"
             
         except ContainerError as e:
-            logger.error(f"Container error: {str(e)}")
+            logger.error(f"Container error: {content_log.error(e)}")  # its text quotes the command
             return f"Container error: {str(e)}"
         except Exception as e:
-            logger.error(f"Error running command in container: {str(e)}")
+            logger.error(f"Error running command in container: {content_log.error(e)}")
             return f"Error: {str(e)}"
         finally:
             # Always clean up the container
@@ -707,7 +710,7 @@ print(json.dumps(result))
         if result.startswith(("Error", "Container error")):
             return result
         added = sessions.add_persisted_packages(self.ensure_user_directory(user_id), manager_name, packages)
-        logger.info(f"Saved {manager_name} packages {added or packages} for user {user_id}")
+        logger.info(f"Saved {len(added)} {manager_name} package(s) for user {user_id}")
         return f"{result.rstrip()}\n{sessions.persisted_note(manager_name, packages, added)}"
 
     def install_python_package(self, user_id, package_name, timeout=300):

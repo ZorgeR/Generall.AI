@@ -21,8 +21,9 @@ from typing import Iterable
 from aiogram import Bot
 from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramBadRequest, TelegramNotFound
-from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardMarkup, InputMediaPhoto, Message, ReactionTypeEmoji
+from aiogram.types import BufferedInputFile, InlineKeyboardMarkup, InputMediaPhoto, Message, ReactionTypeEmoji
 
+import content_log
 from bot import rich as rich_render
 from bot.ui import LEGACY_MARKDOWN, is_not_modified, strip_markdown
 
@@ -73,7 +74,7 @@ def _caption(caption: str | None) -> str | None:
 def _input_file(source: str | Path | bytes, filename: str | None):
     if isinstance(source, (bytes, bytearray)):
         return BufferedInputFile(bytes(source), filename=filename or "file")
-    return FSInputFile(str(source), filename=filename)
+    return rich_render.WorkspaceFile(str(source), filename=filename)
 
 
 class ChatSender:
@@ -215,7 +216,7 @@ class ChatSender:
         try:
             payload = rich_render.html_message(extraction.plain_text)
         except Exception as e:  # noqa: BLE001 - optional dependency / parser failure
-            logger.debug("Rich HTML conversion failed: %s", e)
+            logger.debug("Rich HTML conversion failed: %s", content_log.error(e))
             return []
         if payload is None:
             # Too big for one HTML message: retry the halves separately (each may
@@ -242,7 +243,7 @@ class ChatSender:
         """Deliver inline media as ordinary photos/videos (non-rich tiers). Never raises."""
         sent: list[Message] = []
         for item in items:
-            source = item.source if isinstance(item.source, str) else FSInputFile(str(item.source))
+            source = item.source if isinstance(item.source, str) else rich_render.WorkspaceFile(str(item.source))
             caption = _caption(item.alt) or None
             try:
                 if item.kind == "video":
@@ -250,14 +251,14 @@ class ChatSender:
                 else:
                     sent.append(await self.bot.send_photo(photo=source, caption=caption, **self._kw()))
             except Exception as e:  # noqa: BLE001
-                logger.warning("Could not send inline media %s: %s", item.source, e)
+                logger.warning("Could not send an inline %s: %s", item.kind, content_log.error(e))
         return sent
 
     async def _send_markdown_v2(self, chunk: str) -> list[Message]:
         try:
             pieces = rich_render.markdown_v2_chunks(chunk)
         except Exception as e:  # noqa: BLE001 - telegramify-markdown missing or failed
-            logger.debug("MarkdownV2 conversion unavailable: %s", e)
+            logger.debug("MarkdownV2 conversion unavailable: %s", content_log.error(e))
             return []
         sent: list[Message] = []
         for piece in pieces:

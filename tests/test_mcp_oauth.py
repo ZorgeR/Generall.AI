@@ -204,6 +204,18 @@ async def test_a_refused_sign_in_reaches_the_flow_and_the_page_says_so(world, en
     assert mcp_store.load_user(USER)[0]["error"] == mcp_store.SIGN_IN_NEEDED
 
 
+async def test_what_somebody_writes_into_the_callback_link_is_not_logged(world, endpoint, caplog):
+    """A line break in it would even look like a line of the bot's own."""
+    caplog.set_level(logging.INFO)
+    _, status = await mcp(f"add notion {MCP_URL}")
+    url = await wait_for_button(status)
+    state = dict(p.split("=", 1) for p in urlsplit(url).query.split("&"))["state"]
+    await browser_get(f"{endpoint.base}/oauth/callback?error=x%0A2026-01-01+00:00:00+-+bot.app+-+INFO+-+Shutting+down:+words&state={state}")
+    await asyncio.wait_for(sign_in_task(USER, "notion"), 5)
+    assert "was not completed" in last_edit(status)
+    assert "refused for" in caplog.text and "Shutting" not in caplog.text and "words" not in caplog.text
+
+
 async def test_a_token_error_is_reported_without_the_code_or_state(world, endpoint, caplog):
     caplog.set_level(logging.DEBUG)
     _, status = await mcp(f"add notion {MCP_URL}")

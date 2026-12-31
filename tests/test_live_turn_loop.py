@@ -1013,7 +1013,6 @@ async def test_a_backgrounded_subagents_tokens_are_recorded_as_they_arrive(agent
     rows: list[dict] = []
     tracker = SimpleNamespace(track_usage=lambda uid, **k: rows.append(k))
     agent_runner.record_usage(tracker, "7", trace)  # the turn ends now: nothing of the child's yet
-    agent_runner.record_late_usage(tracker, "7", trace)
     assert rows == []
     assert await host.adopted[0]["task"] == "REPORT"
     assert [(r["model"], r["api_calls"], r["input_tokens"], r["output_tokens"]) for r in rows] == [(agents_main.ANTHROPIC_MODEL, 1, 10, 5)]

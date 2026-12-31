@@ -7,6 +7,8 @@ import re
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardMarkup, Message
 
+import content_log
+
 logger = logging.getLogger(__name__)
 
 LEGACY_MARKDOWN = "Markdown"
@@ -53,7 +55,7 @@ async def edit_md(message: Message, text: str, reply_markup: InlineKeyboardMarku
         except TelegramBadRequest as e2:
             if _is_not_modified(e2):
                 return None
-            logger.warning("edit_md failed: %s", e2)
+            logger.warning("edit_md failed: %s", content_log.error(e2))
             return None
 
 

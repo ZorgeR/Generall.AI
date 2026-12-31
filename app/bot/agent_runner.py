@@ -26,7 +26,6 @@ A failed turn is not a dead end either: the status becomes "❌ <plain-language
 reason> (trace <id>)" (``friendly_error``: rate limit, overloaded provider, network,
 request too large, Telegram refusal, or a generic line; the id is in the log) with a
 🔁 Retry button, backed by a turn record that carries the prompt and ``error``.
-The tokens spent before the failure are still accounted for.
 
 While the agent works, the turn has an inbox (``bot.inbox``): what the user sends in the
 same chat and topic is handed to the agent between two steps instead of waiting for a
@@ -39,9 +38,10 @@ consume are part of the turn record ("[Sent while I was working]"), so Retry rep
 scheduled task (or a notification turn) that read one and still answers the quiet marker stays
 quiet and hands the messages it read back to the queue with the unread ones, as one turn.
 
-A call moved to the background keeps spending after the turn's usage was recorded (a video
-generation, a subagent, a slow image): from then on every addition to the turn's trace is
-recorded as it arrives (``record_late_usage``). A failed turn cancels the calls it moved to the
+What a turn used is recorded once, however it ended (answered, stopped, failed: ``record_spending``);
+until then ``bot.spend`` counts it from the running turn. A call moved to the background keeps
+spending after that (a video generation, a subagent, a slow image): from then on every addition to
+the turn's trace is recorded as it arrives (``record_usage``). A failed turn cancels the calls it moved to the
 background (silently), so Retry is the only re-run; a successful or stopped turn keeps them.
 """
 from __future__ import annotations
@@ -50,7 +50,10 @@ import asyncio
 import inspect
 import json
 import logging
+import time
+import traceback
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -59,7 +62,8 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message
 
-from bot import background, inbox, turn_actions
+import content_log
+from bot import background, inbox, notices, spend, turn_actions
 from bot.limits import usage_line
 from bot.media import synthesize_speech, user_dir
 from bot.queue import STOP_CALLBACK_PREFIX, JobContext
@@ -74,6 +78,7 @@ logger = logging.getLogger(__name__)
 
 THINKING = "💭 *Thinking...*"
 QUIET_MARKER = "<no_update/>"  # a scheduled task answers with this alone when there is nothing to say
+QUOTA_SECONDS = 5.0  # how long the usage line of the status is shown before it is read again
 STOPPED_NOTE = "⏹ Stopped — partial answer, not saved to memory."
 
 # Plain-language reasons for a failed turn (friendly_error). The technical detail is in the log.
@@ -134,15 +139,20 @@ def _agents():
     return agents
 
 
-def takes_live_turn(agent_cls) -> bool:
-    """The agent class takes ``inbox=`` and ``background=`` (or any keyword arguments)."""
+def takes(agent_cls, *names: str) -> bool:
+    """The agent class takes these keyword arguments (or any)."""
     try:
         params = inspect.signature(agent_cls).parameters
     except (TypeError, ValueError):
         return False
     if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
         return True
-    return "inbox" in params and "background" in params
+    return all(name in params for name in names)
+
+
+def takes_live_turn(agent_cls) -> bool:
+    """The agent class takes ``inbox=`` and ``background=``."""
+    return takes(agent_cls, "inbox", "background")
 
 
 def with_drained(prompt_text: str, prompt_blocks: list | None, box: inbox.TurnInbox | None) -> tuple[str, list | None]:
@@ -255,31 +265,14 @@ def reasoning_text(messages: list) -> str:
 
 
 def record_usage(stats_tracker, user_id: str, trace) -> None:
-    """Token accounting: one usage row per model used in this turn (never raises)."""
-    try:
-        for model, u in (trace.usage_by_model or {}).items():
-            stats_tracker.track_usage(
-                user_id,
-                model=model,
-                api_calls=u["api_calls"],
-                input_tokens=u["input_tokens"],
-                output_tokens=u["output_tokens"],
-                cache_read_tokens=u["cache_read_tokens"],
-                cache_write_tokens=u["cache_write_tokens"],
-                tool_calls=trace.total,
-                duration_s=trace.elapsed,
-                cost_usd=trace.model_cost(model),
-            )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("Could not record token usage for %s: %s", user_id, e)
+    """Token accounting: one usage row per model used in this turn (never raises). The turn's tool
+    calls are on one of them, the most used model's, so that a sum over the rows counts them once.
 
+    Usage that still reaches ``trace`` afterwards (a call the turn moved to the background or that a
+    Stop left behind: Veo, a subagent's model calls, a slow image) is recorded as it arrives, one row
+    per addition with exactly that usage, so nothing is lost and nothing is counted twice."""
 
-def record_late_usage(stats_tracker, user_id: str, trace) -> None:
-    """After ``record_usage``: usage that still reaches ``trace`` (a call the turn moved to the
-    background: Veo, a subagent's model calls, a slow image) is recorded as it arrives, one usage
-    row per addition with exactly that usage, so nothing is lost and nothing is counted twice."""
-
-    def late(model: str, counts: dict, cost_usd: float | None) -> None:
+    def store(model: str, counts: dict, cost_usd: float | None, *, tool_calls: int = 0, duration_s: float = 0.0) -> None:
         try:
             if cost_usd is None:
                 from models import estimate_cost
@@ -289,12 +282,15 @@ def record_late_usage(stats_tracker, user_id: str, trace) -> None:
             stats_tracker.track_usage(
                 user_id, model=model, api_calls=counts["api_calls"], input_tokens=counts["input_tokens"],
                 output_tokens=counts["output_tokens"], cache_read_tokens=counts["cache_read_tokens"],
-                cache_write_tokens=counts["cache_write_tokens"], tool_calls=0, duration_s=0.0, cost_usd=cost_usd,
+                cache_write_tokens=counts["cache_write_tokens"], tool_calls=tool_calls, duration_s=duration_s, cost_usd=cost_usd,
             )
         except Exception as e:  # noqa: BLE001
-            logger.warning("Could not record late token usage for %s: %s", user_id, e)
+            logger.warning("Could not record token usage for %s: %s", user_id, content_log.error(e))
 
-    trace.on_late_usage = late
+    usage = trace.settle(store)
+    main = max(usage, key=lambda model: usage[model]["api_calls"], default=None)
+    for model, u in usage.items():
+        store(model, u, u["cost_usd"], tool_calls=trace.total if model == main else 0, duration_s=trace.elapsed)
 
 
 async def send_reasoning_file(sender: ChatSender, messages: list, settings: UserSettings, caption: str = "Reasoning history.") -> None:
@@ -306,7 +302,7 @@ async def send_reasoning_file(sender: ChatSender, messages: list, settings: User
     try:
         await sender.send_document(text.encode("utf-8"), filename=f"reasoning_{sender.chat_id}_{uuid.uuid4().hex[:8]}.txt", caption=caption)
     except Exception as e:  # noqa: BLE001
-        logger.error("Error sending reasoning file: %s", e)
+        logger.error("Error sending reasoning file: %s", content_log.error(e))
 
 
 def _close_drafts(on_text_chunk) -> None:
@@ -324,9 +320,9 @@ async def save_turn(user_id: str, record: turn_actions.TurnRecord, messages: lis
     """
     reasoning = reasoning_text(messages) if settings.get("reasoning_context", "enabled") and messages else ""
     try:
-        await turn_actions.save(user_id, record, reasoning or None)
+        await turn_actions.save(user_id, record, reasoning or None)  # trusted path: a user id, not a path
     except Exception as e:  # noqa: BLE001
-        logger.error("Could not save turn %s for %s (no turn buttons): %s", record.id, user_id, e)
+        logger.error("Could not save turn %s for %s (no turn buttons): %s", record.id, user_id, content_log.error(e))
         return None
     return record
 
@@ -346,7 +342,7 @@ async def send_partial_answer(sender: ChatSender, on_text_chunk) -> None:
         if partial:
             await sender.send_markdown(f"{partial}\n\n{STOPPED_NOTE}")
     except Exception as e:  # noqa: BLE001
-        logger.warning("Could not send the partial answer to %s: %s", sender.chat_id, e)
+        logger.warning("Could not send the partial answer to %s: %s", sender.chat_id, content_log.error(e))
 
 
 async def run_turn(
@@ -365,6 +361,7 @@ async def run_turn(
     reasoning_caption: str = "Reasoning history.",
     quiet_marker: str | None = None,
     quiet_notice: str | None = None,
+    unattended: bool = False,
 ) -> TurnResult | None:
     """Run the agent on ``prompt`` (a string, or a list of content blocks built with
     ``agents.content``: text and media refs) and deliver the result. Returns None after reporting an error.
@@ -380,6 +377,9 @@ async def run_turn(
     queued again with the unread ones, as one turn (``inbox.finish``). The marker is stored on the turn
     record, so Retry runs with it again. Such a turn never shows the browser's live view (it
     would stay behind after a quiet run).
+
+    ``unattended``: nobody is waiting for this turn (a scheduled task, a background task's result),
+    so today's budget for everyone holds for the admin too (``bot.spend``).
     """
     from stats import stats_tracker
     from agents import content as prompt_content  # no import-time side effects; after the patcher ran
@@ -406,12 +406,21 @@ async def run_turn(
     status_msg = StatusMessage(sender, status, rich=rich_enabled, header=header, stop_callback=stop_callback)
     keep_summary = bool(settings.get("trace", "keep_summary"))
 
+    quota_text, quota_until = "", 0.0
+
+    def quota_now() -> str:
+        """The usage line, read again every few seconds: a turn may update its status many times a second."""
+        nonlocal quota_text, quota_until
+        if time.monotonic() >= quota_until:
+            quota_text, quota_until = usage_line(user_id, limit), time.monotonic() + QUOTA_SECONDS
+        return quota_text
+
     async def update_status(step: str, details: str, iteration: Any, critique: Any) -> None:
         if step == "saving":
             iteration, critique = "final", "end"
         if ctx is not None:
             ctx.set_progress(f"{step}: {details}"[:120])
-        await status_msg.update(step=step, details=details, iteration=iteration, critique=critique, trace=trace, quota=usage_line(user_id, limit))
+        await status_msg.update(step=step, details=details, iteration=iteration, critique=critique, trace=trace, quota=quota_now())
 
     # Drafts carry the job id, so Telegram's Stop button on a draft names the job to cancel.
     on_text_chunk = create_streaming_callback(
@@ -431,6 +440,22 @@ async def run_turn(
         # Leftovers become the next turn; at shutdown the queue is closing, so they are dropped.
         inbox.finish(box, discard=ctx is not None and ctx.cancel_reason == "shutdown", read=read)
 
+    # Once the agent has read a message of the user, somebody is waiting for the turn after all.
+    money = spend.TurnSpend(user_id, trace, unattended=lambda: unattended and not (box is not None and box.consumed_user_items))
+    recorded = False
+
+    def record_spending() -> None:
+        """What the turn used goes to stats.db, once, however it ended: stopped and failed turns cost
+        money too. What its background calls use from now on is recorded as it arrives."""
+        nonlocal recorded
+        if recorded:
+            return
+        recorded = True
+        money.close()  # first: a turn that is in the database must not be counted in memory too (bot.spend)
+        record_usage(stats_tracker, user_id, trace)
+        if ctx is None or ctx.cancel_reason != "shutdown":
+            notices.watch_day_budget(bot)
+
     agent_settings = user_settings
     if quiet_marker:
         # A scheduled task runs unattended, and a quiet run must leave nothing in the chat: no
@@ -447,6 +472,9 @@ async def run_turn(
             host = background.host_for(user_id, bot=bot, chat_id=chat_id, thread_id=thread_id)
             host_turn = host.turn
             live = {"inbox": box, "background": host}
+            host.announce_held()  # results that waited for a turn the limits allow
+        if takes(agents.ChainOfThoughtAgent, "spend"):
+            live["spend"] = money
         agent = agents.ChainOfThoughtAgent(
             model_type="anthropic",
             model=ANTHROPIC_MODEL,
@@ -470,8 +498,7 @@ async def run_turn(
         if ctx is not None:
             ctx.stoppable = False
         stats_tracker.track_message_sent(user_id)
-        record_usage(stats_tracker, user_id, trace)
-        record_late_usage(stats_tracker, user_id, trace)  # calls still running in the background
+        record_spending()
 
         # A trailing <follow_ups> block becomes buttons; it is never part of the visible answer.
         display, suggestions = turn_actions.parse_follow_ups(response or "")
@@ -488,7 +515,9 @@ async def run_turn(
             else:
                 await delete_quietly(status)
             return TurnResult(response="", messages=messages, turn_id=None, quiet=True)
-        limit_reached = getattr(getattr(agent, "agent", None), "limit_reached", False) is True
+        core = getattr(agent, "agent", None)
+        # Continue is for a turn that ran out of tool calls; one that ran out of money cannot go on.
+        limit_reached = getattr(core, "limit_reached", False) is True and getattr(core, "budget_reached", False) is not True
         record = await save_turn(user_id, turn_actions.TurnRecord(
             id=turn_actions.new_turn_id(), prompt=record_prompt, prompt_blocks=record_blocks, response=display, speak=speak, thread_id=thread_id,
             limit_reached=limit_reached, follow_ups=suggestions, reasoning_caption=reasoning_caption, quiet_marker=quiet_marker,
@@ -499,12 +528,17 @@ async def run_turn(
             from voice import VoiceManager
 
             voice_id = VoiceManager().get_user_voice(user_id)
-            audio = await synthesize_speech(display, voice_id)
+            try:
+                with money.hold("send_voice_message", {"text": display}) or nullcontext():
+                    audio = await synthesize_speech(display, voice_id, user_id=user_id)
+            except spend.BudgetError as e:
+                logger.info("No spoken reply for %s: about %s, %s left", user_id, spend.usd(e.cost), spend.usd(e.left))
+                audio = None  # the text answer follows as usual
             if audio:
                 try:
                     await sender.send_voice(audio)
                 except Exception as e:  # noqa: BLE001
-                    logger.error("Error sending voice reply: %s", e)
+                    logger.error("Error sending voice reply: %s", content_log.error(e))
 
         actions = turn_actions.record_actions(record) if record is not None else []
         placed = False
@@ -527,8 +561,7 @@ async def run_turn(
         return TurnResult(response=display, messages=messages, turn_id=record.id if record is not None else None)
     except asyncio.CancelledError:
         close_inbox()  # a Stop or the deadline: the unread messages still get their turns
-        if not agent_done:
-            record_late_usage(stats_tracker, user_id, trace)  # calls moved to the background keep running
+        record_spending()
         reason = ctx.cancel_reason if ctx else None
         if reason == "user" and not agent_done:
             await send_partial_answer(sender, on_text_chunk)
@@ -541,10 +574,10 @@ async def run_turn(
         close_inbox()
         _close_drafts(on_text_chunk)
         trace_id = str(uuid.uuid4())
-        logger.exception("Turn failed for user %s (trace %s): %s", user_id, trace_id, e)
-        if not agent_done:
-            record_usage(stats_tracker, user_id, trace)  # the tokens spent before the failure
-            record_late_usage(stats_tracker, user_id, trace)
+        # Not logger.exception: it would add the error's text, which can quote the conversation.
+        stack = "".join(traceback.format_tb(e.__traceback__))
+        logger.error("Turn failed for user %s (trace %s): %s\n%s", user_id, trace_id, content_log.error(e), stack)
+        record_spending()
         if status_final:
             return None  # the answer (or the summary) is already there; nothing to replace it with
         if host is not None:
@@ -564,4 +597,5 @@ async def run_turn(
         await status_msg.fail(f"❌ {reason}", actions=actions)
         return None
     finally:
-        close_inbox()  # idempotent: already closed on every path above
+        close_inbox()  # both idempotent: already done on every path above
+        record_spending()

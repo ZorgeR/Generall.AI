@@ -260,8 +260,7 @@ def test_download_webpage_uses_the_extractor_and_keeps_save_to_file(file_ops_mod
     ops.base_path = tmp_path / "data" / "7"
     ops.downloads_path = ops.base_path / "downloads"
     ops.downloads_path.mkdir(parents=True)
-    monkeypatch.setattr(file_ops_module.requests, "get",
-                        lambda url, **kw: SimpleNamespace(text=HTML, raise_for_status=lambda: None))
+    monkeypatch.setattr(file_ops_module.safe_fetch, "fetch_text", lambda url, **kw: HTML)
 
     preview = ops.download_webpage("https://example.com/post", max_chars=120)
     assert preview.endswith("...") and len(preview) == 123 and "Login" not in preview
@@ -271,7 +270,7 @@ def test_download_webpage_uses_the_extractor_and_keeps_save_to_file(file_ops_mod
     content = (ops.downloads_path / "post.txt").read_text(encoding="utf-8")
     assert "Sentence number 11" in content and "1200" in content and "Cookie settings" not in content
 
-    monkeypatch.setattr(file_ops_module.requests, "get", lambda url, **kw: (_ for _ in ()).throw(OSError("dns")))
+    monkeypatch.setattr(file_ops_module.safe_fetch, "fetch_text", lambda url, **kw: (_ for _ in ()).throw(OSError("dns")))
     assert ops.download_webpage("https://nope").startswith("Error downloading webpage: dns")
 
 
@@ -284,9 +283,8 @@ def ops_in_data(file_ops_module, tmp_path, monkeypatch):
     (victim / "settings.json").write_text('{"keep": true}', encoding="utf-8")
     ops = file_ops_module.FileOperations("111")
     (ops.base_path / "a.txt").write_text("hello", encoding="utf-8")
-    page = SimpleNamespace(text=HTML, raise_for_status=lambda: None,
-                           iter_content=lambda chunk_size: iter([b"payload"]))
-    monkeypatch.setattr(file_ops_module.requests, "get", lambda url, **kw: page)
+    monkeypatch.setattr(file_ops_module.safe_fetch, "fetch_text", lambda url, **kw: HTML)
+    monkeypatch.setattr(file_ops_module.safe_fetch, "fetch", lambda url, out, **kw: out.write(b"payload"))
     return SimpleNamespace(ops=ops, data=tmp_path / "data", victim=victim, outside=tmp_path / "outside.txt")
 
 

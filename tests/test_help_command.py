@@ -121,6 +121,12 @@ async def test_startup_registers_the_command_menu(quiet_startup):
     assert [c.command for c in menu] == MENU
 
 
+async def test_startup_names_models_the_budgets_cannot_count(quiet_startup, monkeypatch, caplog):
+    monkeypatch.setattr(app.models, "unpriced_models", lambda: ["new-model"])
+    await app.on_startup(StartupBot())
+    assert "No price known for new-model" in caplog.text
+
+
 async def test_a_refused_command_menu_does_not_stop_startup(quiet_startup, caplog):
     bot = StartupBot(error=RuntimeError("Bad Request: method not found"))
     with caplog.at_level(logging.WARNING, logger="bot.app"):

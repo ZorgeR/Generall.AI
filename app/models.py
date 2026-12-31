@@ -232,13 +232,30 @@ VIDEO_TOOLS_ENABLED = _VIDEO_TOOLS in ("1", "true", "yes", "on") or (_VIDEO_TOOL
 # with audio vs $0.20/s without at standard quality).
 VEO_GENERATE_AUDIO = _env("VEO_GENERATE_AUDIO", "true").strip().lower() in ("1", "true", "yes", "on")
 
+# Search (agents/search_tools.py) - deep_research on Perplexity's Agent API, which picks the
+# model, the tools and the number of steps by an effort level. The Sonar model names are gone
+# since 2026-09-27; Perplexity's migration guide replaces them like this. They are still read,
+# from the old PERPLEXITY_MODEL setting and from an agent that finds one in its transcript.
 # ---------------------------------------------------------------------------
-# Search (agents/search_tools.py) - Perplexity deep_research default; the tool
-# schema still offers the full PERPLEXITY_MODELS enum to the agent
-# ---------------------------------------------------------------------------
-PERPLEXITY_MODEL = _env("PERPLEXITY_MODEL", "sonar")
-PERPLEXITY_MODELS = ("sonar-reasoning-pro", "sonar-pro", "sonar")
-PERPLEXITY_REASONING_MODEL = "sonar-reasoning-pro"
+PERPLEXITY_EFFORTS = ("fast", "low", "medium", "high")  # xhigh and ultra exist too, for open-ended work of 300 steps
+_SONAR_EFFORTS = {"sonar": "fast", "sonar-pro": "fast", "sonar-reasoning": "low", "sonar-reasoning-pro": "low", "sonar-deep-research": "high"}
+# The released version of a level to ask for instead of its newest one. Since 2026-12-01 "high" searches from
+# programs, and its answer then cites [web:3] without saying which page that is; this version still says it.
+PERPLEXITY_VERSIONS = {"high": "high@2026-11-11.0"}
+
+
+def _known_effort(name) -> str | None:
+    name = str(name or "").strip().lower()
+    return name if name in PERPLEXITY_EFFORTS else _SONAR_EFFORTS.get(name)
+
+
+PERPLEXITY_EFFORT = _known_effort(_env("PERPLEXITY_EFFORT", "")) or _known_effort(_env("PERPLEXITY_MODEL", "")) or "medium"
+
+
+def perplexity_effort(args: dict | None = None) -> str:
+    """The effort level a ``deep_research`` call asks for, by its ``effort`` or an old ``model`` name."""
+    args = args if isinstance(args, dict) else {}
+    return _known_effort(args.get("effort")) or _known_effort(args.get("model")) or PERPLEXITY_EFFORT
 
 # ---------------------------------------------------------------------------
 # Text to speech (bot/media.py voice replies, agents/user_interactions.py)
@@ -494,3 +511,71 @@ def estimate_video_cost(model: str, seconds: float) -> float | None:
     """USD estimate for ``seconds`` of generated video, or None when the model has no price."""
     price = VIDEO_PRICES_PER_SECOND.get(model)
     return None if price is None else seconds * price
+
+
+# ---------------------------------------------------------------------------
+# Other paid services, in USD (list prices, December 2026), so that the spending limits
+# (bot/spend.py) see them too. Not covered: SMS (the price depends on the country),
+# embeddings (fractions of a cent a month), S3 storage and the server itself.
+# ---------------------------------------------------------------------------
+WHISPER_USD_PER_MINUTE = 0.006
+TTS_USD_PER_1K_CHARS = 0.10  # ElevenLabs Multilingual v2, pay as you go
+TAVILY_USD_PER_CREDIT = 0.008  # a basic search is one credit, an advanced one two
+# What a deep_research run may cost, by effort: set aside before it starts, and counted when Perplexity
+# does not say what it cost (it does: usage.cost.total_cost). About four times the average of Perplexity's
+# own benchmark runs ($0.002, $0.012, $0.031 and $0.136).
+PERPLEXITY_HOLD_USD = {"fast": 0.01, "low": 0.05, "medium": 0.15, "high": 0.60}
+
+# What a single call of an expensive tool may cost, set aside before it starts: with less than
+# this left in the budget it is refused. The real cost is recorded afterwards.
+IMAGE_HOLD_USD = 0.20  # one picture at a high quality, or one GIF
+STORY_HOLD_USD = 0.40  # as many pictures as the story takes
+SUBAGENT_HOLD_USD = {"main": 0.10, "fast": 0.02}  # the two model calls a subagent makes before it can be ended
+LAYER_HOLD_USD = {"1K": 0.034, "2K": 0.050, "4K": 0.113}  # per picture of GEMINI_LAYER_MODEL
+_VIDEO_TOOLS = ("video_generator", "image_to_video_generator", "video_from_reference_images",
+                "video_interpolation_generator", "video_extension_generator")
+
+
+def _count(value, default: int, most: int) -> int:
+    """How many pictures a tool argument asks for: a number, a numeric string or a list of names."""
+    if isinstance(value, (list, tuple)):
+        value = len(value)
+    try:
+        return min(most, max(1, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def estimate_tool_cost(tool_name: str, tool_args: dict | None = None) -> float:
+    """USD to set aside for one call of ``tool_name``; 0 for tools that cost nothing worth holding."""
+    args = tool_args if isinstance(tool_args, dict) else {}
+    if tool_name in _VIDEO_TOOLS:
+        seconds = VEO_EXTENSION_SECONDS if tool_name == "video_extension_generator" else VEO_DEFAULT_SECONDS
+        return seconds * VIDEO_PRICES_PER_SECOND.get(VEO_MODEL, max(VIDEO_PRICES_PER_SECOND.values()))
+    if tool_name == "generate_image":
+        return IMAGE_HOLD_USD * _count(args.get("variants"), 1, IMAGE_MAX_VARIANTS)
+    if tool_name == "generate_animation" or (tool_name == "edit_animation" and args.get("edit_prompt")):
+        return IMAGE_HOLD_USD  # other GIF edits only reorder frames and call no model
+    if tool_name == "generate_story_images":
+        return STORY_HOLD_USD
+    if tool_name in ("split_image_layers", "cut_out_objects"):
+        each = LAYER_HOLD_USD.get(str(args.get("size") or "2K").strip().upper(), LAYER_HOLD_USD["2K"])
+        if tool_name == "split_image_layers":
+            elements = args.get("elements")
+            return each * (_count(elements, 5, 5) + 1 if elements else _count(args.get("layers"), 4, 6))
+        return each * _count(args.get("objects"), 1, 6)
+    if tool_name == "deep_research":
+        return PERPLEXITY_HOLD_USD[perplexity_effort(args)]
+    if tool_name == "send_voice_message":
+        return len(str(args.get("text") or "")) / 1000 * TTS_USD_PER_1K_CHARS
+    if tool_name == "run_subagent":
+        return SUBAGENT_HOLD_USD["fast" if args.get("model") == "fast" else "main"]
+    return 0.0
+
+
+def unpriced_models() -> list[str]:
+    """Configured models without a price above: their use is recorded, but costs $0 for the budgets."""
+    images = {b.model for b in (*IMAGE_BACKENDS.values(), *ANIMATION_BACKENDS.values())} | {GEMINI_IMAGE_MODEL_PRO, GEMINI_LAYER_MODEL}
+    tokens = {ANTHROPIC_MODEL, ANTHROPIC_MODEL_FAST, OPENAI_MODEL, VIDEO_FRAMES_MODEL}
+    videos = {VEO_MODEL} if VIDEO_TOOLS_ENABLED else set()
+    return sorted((tokens - set(MODEL_PRICES)) | (images - set(IMAGE_TOKEN_PRICES)) | (videos - set(VIDEO_PRICES_PER_SECOND)))

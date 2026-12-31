@@ -21,6 +21,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import safe_files
 from agents import content
 from agents.paths import resolve_under
 
@@ -172,7 +173,7 @@ class VisionTools:
             if model == "openai":
                 text = await media.describe_image_openai(question, prepared, user_id=self.user_id)
             else:
-                text = await media.describe_image_anthropic(question, prepared)
+                text = await media.describe_image_anthropic(question, prepared, user_id=self.user_id)
         finally:
             await asyncio.to_thread(_unlink_quietly, prepared)
         return text or "Error: the model returned no description."
@@ -197,7 +198,8 @@ class VisionTools:
         except ValueError:
             # not a document type with a reader: let the describe path have a go (it reports its own errors)
             text = await media.describe_document(
-                (question or "").strip() or "Describe the contents of this document in detail.", str(resolved)
+                (question or "").strip() or "Describe the contents of this document in detail.", str(resolved),
+                user_id=self.user_id,
             )
             return text
         return f"{rel}\n\n{cap_text(text)}"
@@ -205,7 +207,7 @@ class VisionTools:
     # ---- helpers -----------------------------------------------------------------
     def _resolve(self, path: str, fallback_dirs: tuple[str, ...]) -> Path | None:
         resolved = resolve_under(self.base_path, path, fallback_dirs=fallback_dirs)
-        return resolved if resolved is not None and resolved.is_file() else None
+        return resolved if resolved is not None and safe_files.is_file(resolved) else None
 
     def _rel(self, path: Path) -> str:
         try:
@@ -247,6 +249,6 @@ def _clamp_px(value) -> int | None:
 
 def _unlink_quietly(path: str) -> None:
     try:
-        os.unlink(path)
+        os.unlink(path)  # trusted path: the copy in the system temp folder
     except OSError:
         pass

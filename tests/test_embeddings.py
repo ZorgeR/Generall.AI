@@ -208,12 +208,12 @@ def test_files_are_written_atomically(env, monkeypatch):
 
     real_replace = os.replace
 
-    def failing_replace(src, dst):
+    def failing_replace(src, dst, **kw):
         if str(dst).endswith("metadata.json"):
             raise OSError("disk full")
-        return real_replace(src, dst)
+        return real_replace(src, dst, **kw)
 
-    monkeypatch.setattr(embeddings.os, "replace", failing_replace)
+    monkeypatch.setattr(os, "replace", failing_replace)
     emb.add_conversation("Q two", "A two", "t2")  # fails inside _save_state, must not raise
     monkeypatch.undo()
     assert emb.metadata_path.read_text() == before_meta  # the old metadata is intact

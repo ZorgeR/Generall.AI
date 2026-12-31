@@ -86,8 +86,10 @@ GALL.AI (General AI) is a sophisticated multimodal agent system with telegram bo
 - **🔌 MCP servers**: connect your own Model Context Protocol tool servers with `/mcp` (a token, or a one-tap OAuth sign-in for Notion, Linear, Sentry, …) and the agent uses their tools
 - **❓ /help and a command menu**: `/help` lists what the bot can do, the commands and example prompts; the commands
   show up in Telegram's "/" menu
-- **📊 /usage**: your limit, bonus actions, limit resets and usage for the last 30 days (actions, tokens, estimated
-  cost, reminders, workspace size)
+- **📊 /usage**: your limit, budget, bonus actions, limit resets and usage for the last 30 days (actions, tokens,
+  estimated cost, reminders, workspace size)
+- **💵 Spending limits**: a budget in dollars per user and one for everyone per day; scheduled tasks pause when it is
+  used up, and **🙋 Ask for more** sends the admin a request they answer with one tap
 - **🎁 Bonuses and limit resets**: the admin gives a user extra actions, or one user or everyone limit resets with a
   message and an expiry date; users are notified and use a reset when they want
 - **🔌 Advanced Agent Architecture**: Powered by a modular agent system with specialized tools for different tasks
@@ -403,6 +405,21 @@ actions against your quota, requests, answers, tool calls, tokens in/out with th
 estimated cost and a 7-day cost sparkline, active reminders and the size of your workspace. It also shows
 your bonus actions and limit resets, and **🎟 Use a limit reset** starts your count over.
 
+### 💵 Spending limits
+
+Actions count messages and tool calls, but a video costs a thousand times more than asking for the time. So there are
+also limits in dollars, estimated from the providers' prices:
+
+- **Per user**: $25 over the last 30 days (`USER_BUDGET_USD`). The admin gives a user another budget in `/stats` → a
+  user → **💵 Budget**.
+- **Everyone together**: $50 per day (`DAILY_BUDGET_USD`, UTC). The admin is told at 80% and at 100% and can raise it
+  for that day with one tap. The admin's own messages always work; their scheduled tasks stop with the day's budget.
+- **Scheduled tasks**: at most 10 agent tasks per user (`MAX_AGENT_TASKS`).
+
+When something is used up, the bot says what and when you can go on. A running answer ends with what it has, messages
+still waiting are not started, an expensive picture or video is refused when its cost is not left, repeating tasks pause (you are told once) and a
+one-time task is switched off and kept in `/reminders`. **🙋 Ask for more** sends the admin a request, once a day at most.
+
 ### 🎁 Bonuses and limit resets (admin)
 
 In `/stats` → a user:
@@ -697,14 +714,23 @@ The application is configured via environment variables in the `.env` file. Key 
 - `GOOGLE_API_KEY`: API key for Gemini AI models
 - `OPENAI_API_KEY_WHISPER`: API key for OpenAI Whisper (voice transcription)
 - `TAVILY_API_KEY`: API key for Tavily search integration
-- `PERPLEXITY_API_KEY`: API key for Perplexity search integration
+- `PERPLEXITY_API_KEY`: API key for Perplexity (deep research, on its Agent API)
 - `ELEVENLABS_API_KEY`: API key for ElevenLabs voice synthesis
 
 ### 🤖 Telegram Configuration
 
 - `TELEGRAM_BOT_TOKEN`: Your Telegram bot token from BotFather
 - `TELEGRAM_CHAT_ID`: Comma-separated list of initially allowed Telegram chat IDs
-- `TELEGRAM_ADMIN_ID`: Telegram chat ID for the admin user (has unlimited invites and can list all users)
+- `TELEGRAM_ADMIN_ID`: Telegram chat ID for the admin user (has unlimited invites and no limits of their own, can list
+  all users, gets the requests for more and the alerts about the day's budget)
+
+### 💵 Spending limits and logs
+
+- `USER_BUDGET_USD`: what one user may cost over 30 days (default: 25; 0 = no limit)
+- `DAILY_BUDGET_USD`: what everyone together may cost per UTC day (default: 50; 0 = no limit)
+- `MAX_AGENT_TASKS`: scheduled agent tasks one user can have at a time (default: 10; 0 = any number)
+- `LOG_CONTENT`: write messages, tool arguments and results into the server log (default: false: only their sizes
+  are logged). For debugging on your own machine; leave it off wherever other people use the bot
 
 ### 🧠 Agent Configuration
 
@@ -728,7 +754,7 @@ parentheses; see the commented block in `.env.example`):
   `TTS_MODEL` (`eleven_multilingual_v2`).
 - `GPT_IMAGE_MODEL`, `GPT_IMAGE_MODEL_FAST`, `GEMINI_IMAGE_MODEL_FLASH` (`gemini-nano-banana-3`),
   `GEMINI_IMAGE_MODEL_PRO` (`gemini-3-pro-image`), `GEMINI_LAYER_MODEL` (`gemini-nano-banana-3`: layers and
-  cut-outs), `VEO_MODEL`, `PERPLEXITY_MODEL`: image, video and deep-research models.
+  cut-outs), `VEO_MODEL`: image and video models; `PERPLEXITY_EFFORT` (fast, low, medium, high): how deep research works by default.
 
 ### ⚙️ Concurrency
 
@@ -805,7 +831,7 @@ parentheses; see the commented block in `.env.example`):
 4. Use `/settings` to pick a preset (Fast / Balanced / Deep) and customize the bot's behavior
 5. Use `/timezone` (or share your location) so times and reminders are in your local time; `/reminders` to
    manage reminders and scheduled tasks (push, edit, snooze), `/profile` to see what the bot remembers about
-   you, `/usage` for your limit, bonus, limit resets and last 30 days, `/mcp` to connect tool servers, `/sandbox` to see, keep open or close
+   you, `/usage` for your limit, budget, bonus, limit resets and last 30 days, `/mcp` to connect tool servers, `/sandbox` to see, keep open or close
    your sandbox and browser and to forget the browser logins
 6. Keep writing while the agent works: it reads your new messages at its next step. Use `/cancel` to stop the
    task that is running and clear your queue (unread messages and background tasks included); 🛑 Stop under the
@@ -821,7 +847,7 @@ parentheses; see the commented block in `.env.example`):
 9. Admins see token usage and estimated cost per user and in total in `/stats`: a dashboard image
    (messages per day by type, cost per day, top tools, top spenders or a user's hours of activity) and
    a compact text view with bars, a daily sparkline and changes against the previous 30 days. A user's page
-   there sets the limit, gives a bonus or limit resets, and blocks the user.
+   there sets the limit and the budget, gives a bonus or limit resets, and blocks the user.
 
 ### ⏳ Queues and isolation
 
@@ -864,9 +890,12 @@ dropped — add them to `PROD` first) and the keys present in both. Nothing is c
 tracked files are modified on the server; `git fetch` and checkout of the chosen ref; installs the
 uploaded `.env`; `docker compose pull telegram-bot-api` (best effort), `docker compose build --pull
 bot`, `docker compose up -d --remove-orphans`; then waits up to 90 s for the `bot` container to be
-running and to log `is running`. If it does not, the job fails and prints `docker compose ps` and the
-last log lines (the previous commit and `.env.bak` are named for a manual rollback). `data/` is never
-touched, and a concurrency group runs deploys one at a time.
+running and to log `is running`. If it does not, the job fails and prints the state of the containers and what
+the bot said about its start or its crash (the previous commit and `.env.bak` are named for a manual rollback).
+The rest of the bot's log is never printed, because the output of a deploy in a public repository is public; read
+it on the server with `docker compose logs bot`. `data/` is never touched, and a concurrency group runs deploys
+one at a time. The scripts are taken from the branch you run the workflow from, so rolling back to an older
+`ref` still uses the current ones.
 
 ### 🔐 Hosting the sign-in page
 
@@ -904,6 +933,10 @@ that hostname with a Configuration Rule instead of changing the whole zone. **Fl
   startup log line "OAuth callback endpoint listening on …"
 - **🕒 Sharing a location answers "I can't tell the time zone"**: the optional `timezonefinder` package is not
   installed (a commented line in `app/requirements.txt`); install it, or set the zone with `/timezone <city>`
+- **💵 "The bot has used its budget for today"**: raise `DAILY_BUDGET_USD`, or tap a button of the alert the admin got;
+  "you've used your budget" is the user's own: `/stats` → the user → 💵 Budget
+- **📁 A file the admin linked into `data/` is not found**: the bot does not follow links there; put the real file in
+  place, or point `MCP_SERVERS_FILE` / `OAUTH_TLS_CERT` / `OAUTH_TLS_KEY` at it (the startup log names such links)
 - **❌ "The AI provider is rate-limiting us" / "is overloaded"**: the bot already retried three times with
   backoff; wait a moment and press 🔁 Retry under the message
 

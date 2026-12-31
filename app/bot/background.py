@@ -17,7 +17,8 @@ protocol of the agent core). From then on the host owns it, across turns:
   "background task finished" turn through the user's queue, like a scheduled task
   (``NOTIFICATION_PROMPT`` with the facts, header ``NOTIFICATION_HEADER``, the quiet marker
   allowed). Tasks that finish while such a turn is still queued join it instead of queueing
-  another, and a result the agent has read meanwhile is announced no more;
+  another, and a result the agent has read meanwhile is announced no more. Over a limit
+  (``bot.limits``) there is no such turn: the user is told, the result waits for their next one;
 * ``/cancel`` cancels the user's tasks (``cancel_all``, nothing is announced), the Stop
   button does not; a turn that fails cancels the ones it adopted (``cancel_turn``: its Retry
   starts them again); shutdown cancels everyone's (``shutdown``) and refuses new ones.
@@ -40,6 +41,7 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any
 
+import content_log
 from bot import inbox as turn_inbox
 from bot.queue import Job, JobContext
 
@@ -82,6 +84,7 @@ class BackgroundTask:
     silent: bool = False  # cancelled by /cancel, a failed turn or shutdown: nothing is announced
     turn: int = 0  # the host's turn number when it was adopted (cancel_turn)
     result: Any = None  # the raw outcome once finished (``_outcome``), until the record is pruned
+    held: bool = False  # the limits allowed no turn for it: the next turn of its topic gets the notice
     read: bool = False  # the agent has the result (get_task_result / wait_for_tasks); a cancel has nothing to read
 
     @property
@@ -215,9 +218,10 @@ def notification_prompt(records: list[BackgroundTask]) -> str:
 async def _run_notification(bot: Any, batch: _Batch, ctx: JobContext) -> None:
     """The queued turn: what finished, framed so the agent reads it and tells the user what matters
     (or stays quiet). A task whose result the agent has read meanwhile is left out; with none left
-    there is no turn."""
+    there is no turn, and none either when the limits hold it back: the user is told that it ended,
+    and the notice waits for the next turn of that topic (``announce_held``)."""
+    from bot import limits, notices
     from bot.agent_runner import QUIET_MARKER, run_turn
-    from bot.limits import check_user_limits
 
     batch.started = True
     if _batches.get((batch.user_id, batch.thread_id)) is batch:
@@ -230,12 +234,32 @@ async def _run_notification(bot: Any, batch: _Batch, ctx: JobContext) -> None:
     if bot is None:
         logger.error("No bot to tell %s about a finished background task", batch.user_id)
         return
-    _, _, limit = await asyncio.to_thread(check_user_limits, batch.user_id)
+    quota = await asyncio.to_thread(partial(limits.admit, batch.user_id, unattended=True))
+    if not quota.allowed:
+        await _hold_back(bot, batch, records, quota)
+        return
+    await notices.tasks_resumed(batch.user_id)
     await run_turn(
         bot=bot, user_id=batch.user_id, chat_id=int(batch.user_id), prompt=notification_prompt(records),
-        thread_id=batch.thread_id, ctx=ctx, limit=limit, header=NOTIFICATION_HEADER, reasoning_caption=NOTIFICATION_CAPTION,
-        quiet_marker=QUIET_MARKER,
+        thread_id=batch.thread_id, ctx=ctx, limit=quota.limit, header=NOTIFICATION_HEADER, reasoning_caption=NOTIFICATION_CAPTION,
+        quiet_marker=QUIET_MARKER, unattended=True,
     )
+
+
+async def _hold_back(bot: Any, batch: _Batch, records: list[BackgroundTask], quota: Any) -> None:
+    from bot import notices
+    from bot.sender import ChatSender
+
+    logger.info("Results of %d background task(s) of %s wait: %s used up", len(records), batch.user_id, quota.blocked_by)
+    for record in records:
+        record.held = True
+    if quota.total_reached:
+        notices.watch_day_budget(bot)
+    text, markup = await notices.result_waits(batch.user_id, quota, list(dict.fromkeys(r.tool for r in records)))
+    try:
+        await ChatSender(bot, int(batch.user_id), batch.thread_id).send_text(text, markdown=False, reply_markup=markup)
+    except Exception as e:  # noqa: BLE001 - the next turn still gets the notices
+        logger.warning("Could not tell %s about a finished background task: %s", batch.user_id, content_log.error(e))
 
 
 # ---- the host -------------------------------------------------------------------------------------------
@@ -365,6 +389,20 @@ class BackgroundHost:
         if record.unread:
             submit_notification(self.user_id, record.thread_id, [record], seq=seq)
 
+    def _notice(self, record: BackgroundTask) -> turn_inbox.InboxItem:
+        # The notice is rendered when the turn reads it: by then the agent may have read the result.
+        item = turn_inbox.InboxItem(
+            kind=turn_inbox.TASK, future=turn_inbox.ready_future(partial(notice_blocks, record)), thread_id=record.thread_id,
+            label=f"task {record.id}",
+        )
+        item.requeue = partial(self._requeue_notice, record, item.seq)
+        return item
+
+    def announce_held(self) -> None:
+        """A turn of the bound topic starts: it reads about the tasks whose own turn the limits held back."""
+        for record in [t for t in self._tasks.values() if self._here(t) and t.held and t.unread]:
+            record.held = not turn_inbox.deliver_task(self.user_id, record.thread_id, self._notice(record))
+
     def _finished(self, record: BackgroundTask, task: asyncio.Task) -> None:
         status, result = _outcome(task)
         record.status = status
@@ -374,20 +412,14 @@ class BackgroundHost:
         self._prune()
         if record.silent:
             return
-        # The notice is rendered when the turn reads it: by then the agent may have read the result.
-        item = turn_inbox.InboxItem(
-            kind=turn_inbox.TASK, future=turn_inbox.ready_future(partial(notice_blocks, record)), thread_id=record.thread_id,
-            label=f"task {record.id}",
-        )
-        item.requeue = partial(self._requeue_notice, record, item.seq)
-        if turn_inbox.deliver_task(self.user_id, record.thread_id, item):
+        if turn_inbox.deliver_task(self.user_id, record.thread_id, self._notice(record)):
             return
         if status == CANCELLED:
             return  # the agent cancelled it itself: worth a line in a running turn, not a turn of its own
         try:
             submit_notification(self.user_id, record.thread_id, [record])
         except Exception as e:  # noqa: BLE001 - the queue is closed (shutdown)
-            logger.warning("Could not queue the result of background task %s for %s: %s", record.id, self.user_id, e)
+            logger.warning("Could not queue the result of background task %s for %s: %s", record.id, self.user_id, content_log.error(e))
 
 
 _hosts: dict[str, BackgroundHost] = {}

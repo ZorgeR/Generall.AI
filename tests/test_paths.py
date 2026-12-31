@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from agents import paths
+import safe_files
 from agents.paths import regular_files, resolve_under
 
 
@@ -71,7 +71,7 @@ def folder(workspace):
 @pytest.mark.parametrize("by_path", [False, True])
 def test_regular_files_reads_only_regular_files_and_never_follows_links(folder, monkeypatch, by_path):
     if by_path:  # the fallback for platforms without O_NOFOLLOW / dir_fd
-        monkeypatch.setattr(paths.os, "O_NOFOLLOW", 0, raising=False)
+        monkeypatch.setattr(safe_files, "_BY_DESCRIPTOR", False)
     assert [(p.name, text) for p, text in regular_files(folder, "*_note.json")] == [("a_note.json", "mine")]
     assert [p for p in regular_files(folder, "*_note.json")][0][0] == folder / "a_note.json"
 
@@ -79,7 +79,7 @@ def test_regular_files_reads_only_regular_files_and_never_follows_links(folder, 
 @pytest.mark.parametrize("by_path", [False, True])
 def test_regular_files_of_a_linked_or_missing_folder_is_empty(workspace, monkeypatch, by_path):
     if by_path:
-        monkeypatch.setattr(paths.os, "O_NOFOLLOW", 0, raising=False)
+        monkeypatch.setattr(safe_files, "_BY_DESCRIPTOR", False)
     os.symlink(workspace.parent / "41", workspace / "linked")
     assert list(regular_files(workspace / "linked", "*")) == []
     assert list(regular_files(workspace / "missing", "*")) == []

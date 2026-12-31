@@ -355,7 +355,7 @@ async def test_stop_after_the_answer_is_complete_does_not_cut_the_delivery(monke
         await on_text_chunk("Partial", False)
         return "Full answer", []
 
-    async def slow_tts(text, voice_id):
+    async def slow_tts(text, voice_id, *, user_id):
         tts_started.set()
         await release.wait()
         return b"audio"
@@ -398,7 +398,7 @@ async def test_user_cancel_after_the_answer_sends_no_partial(monkeypatch):
         await on_text_chunk("Partial", False)
         return "Full answer", []
 
-    async def slow_tts(text, voice_id):
+    async def slow_tts(text, voice_id, *, user_id):
         tts_started.set()
         await asyncio.sleep(10)
 

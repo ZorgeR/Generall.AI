@@ -252,6 +252,15 @@ async def test_animation_usage_reaches_the_trace(workspace, monkeypatch):
     expected = (50 * 5 + 1835 * 30) / 1_000_000  # ~$0.055, what a 10-frame GIF cost at launch
     assert abs(tools.trace.model_cost(models.GPT_ANIMATION_MODEL) - expected) < 1e-9
 
+    # a redrawn frame is a still image call and is counted the same way; local changes cost nothing
+    tools, _ = make_tools(monkeypatch, Priced(edit_payload=png_bytes()))
+    tools.trace = ToolTrace()
+    source = write_gif(workspace, count=3)
+    await tools.execute_tool("edit_animation", {"path": source, "reverse": True})
+    assert not tools.trace.usage_by_model
+    await tools.execute_tool("edit_animation", {"path": source, "edit_frame": 2, "edit_prompt": "x"})
+    assert abs(tools.trace.model_cost(models.GPT_IMAGE_MODEL) - expected) < 1e-9
+
 
 # ---- edit_animation ------------------------------------------------------------------
 def write_gif(workspace, name="loop.gif", **kw):

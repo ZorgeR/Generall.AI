@@ -134,7 +134,6 @@ class FakeBrowserServer:
     def stop(self):
         if self.stopped.is_set():
             return
-        self.stopped.set()
         try:
             self.sock.close()
         except OSError:
@@ -143,6 +142,7 @@ class FakeBrowserServer:
             os.unlink(self.path)
         except OSError:
             pass
+        self.stopped.set()  # last: whoever waits for it may bind the same path at once
 
 
 class FakeContainer:
@@ -477,8 +477,20 @@ def test_one_session_serves_every_command(env):
     assert run["labels"] == {"generall.sandbox": "shell", "generall.user": "7"}
     assert run["dns"] == ["1.1.1.1", "8.8.8.8"]
     assert "security_opt" not in run  # no-new-privileges would break sudo apt-get
+    assert run["cap_drop"] == ["MKNOD"]
     assert run["volumes"] == {str(env.base / "7"): {"bind": "/home/runner/workspace", "mode": "rw", "propagation": "shared"}}
     assert oct((env.base / "7").stat().st_mode & 0o777) == "0o777"
+
+
+def test_the_log_never_shows_commands_or_package_names(env, caplog):
+    _write(env.base / "7" / "installed_packages.txt", "secret-package\nBad/secret\n")
+    with caplog.at_level("DEBUG"):
+        env.m.exec("7", "echo secret")
+        env.m.install_package("7", "secret-other", "pip")
+        env.docker.of_kind("shell")[0].status = "exited"
+        env.m.exec("7", "echo secret again")
+    assert "1 apt, 0 pip" in caplog.text and "is gone" in caplog.text
+    assert "secret" not in caplog.text
 
 
 def test_users_get_separate_sessions_and_commands_run_concurrently(env):
@@ -990,6 +1002,7 @@ def test_browser_start_command_mounts_and_files(env, monkeypatch):
     run = browser.kwargs
     assert run["name"].startswith("browser-7-") and run["init"] is True and run["user"] == "runner"
     assert run["mem_limit"] == run["memswap_limit"] == "1536m"
+    assert run["cap_drop"] == ["MKNOD"]
     assert run["security_opt"] == ["no-new-privileges"] and run["oom_score_adj"] == 800 and run["pids_limit"] == 512
     assert run["labels"] == {"generall.sandbox": "browser", "generall.user": "7"}
     assert run["network"] == "generall-sandbox"

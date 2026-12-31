@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
@@ -48,6 +49,7 @@ from urllib.parse import parse_qs, urlsplit
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+import content_log
 from bot import mcp_store
 from bot.ui import LEGACY_MARKDOWN, edit_md, escape_markdown, is_not_modified, strip_markdown
 
@@ -771,12 +773,14 @@ async def _sign_in(user_id: str, server: dict, status: Message) -> None:
     except LoginReplaced:
         await edit_md(status, REPLACED_TEXT)
     except LoginRefused as e:
-        logger.info("MCP sign-in to %s refused for %s: %s", name, user_id, e.error)
+        # An OAuth error is one word from a fixed list; anything else in the link was written by somebody.
+        reason = e.error if re.fullmatch(r"[a-z_]{1,40}", e.error) else content_log.show(e.error)
+        logger.info("MCP sign-in to %s refused for %s: %s", name, user_id, reason)
         detail = f" ({escape_markdown(e.description)})" if e.description else ""
         await edit_md(status, f"❌ Sign-in to *{escape_markdown(name)}* was not completed: {escape_markdown(e.error)}{detail}")
     except Exception as e:  # noqa: BLE001 - every reason becomes a message without secrets
         reason = _safe_reason(e, box.get("login"))
-        logger.warning("MCP sign-in to %s failed for %s: %s", name, user_id, reason)
+        logger.warning("MCP sign-in to %s failed for %s: %s", name, user_id, content_log.error(e))
         await edit_md(status, f"❌ Sign-in to *{escape_markdown(name)}* failed: {escape_markdown(reason)}")
     finally:
         drop(box.get("login"))

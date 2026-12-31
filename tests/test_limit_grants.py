@@ -88,11 +88,12 @@ def test_an_existing_database_gets_the_new_column_and_keeps_its_rows(tmp_path, m
 def test_limit_without_extras(tracker):
     act(tracker, 49)
     act(tracker, 30, days=31)  # outside the window
-    assert limits.check_user_limits(USER) == (True, 49, 50)
+    quota = limits.admit(USER)
+    assert (quota.allowed, quota.used, quota.limit) == (True, 49, 50)
     act(tracker, 1)
     quota = get_quota(USER)
     assert not quota.allowed and quota.used == quota.limit == 50 and (quota.bonus_left, quota.resets) == (0, 0)
-    assert "Contact admin" in limits.limit_reached_text(quota)
+    assert "50/50" in limits.limit_reached_text(quota) and "go on from" in limits.limit_reached_text(quota)
 
 
 def test_a_bonus_is_spent_after_the_limit_and_never_counts_again(tracker):
@@ -170,8 +171,9 @@ def test_expired_resets_are_gone_and_the_soonest_is_spent_first(tracker):
 def test_the_admin_and_unlimited_users_are_never_blocked(tracker):
     act(tracker, 500)
     tracker.set_user_limit(USER, 0)
-    assert limits.check_user_limits(USER) == (True, 500, None)
-    assert limits.check_user_limits(ADMIN) == (True, 0, None)
+    for user_id, used in ((USER, 500), (ADMIN, 0)):
+        quota = limits.admit(user_id)
+        assert (quota.allowed, quota.used, quota.limit) == (True, used, None)
 
 
 # ---- sending ----------------------------------------------------------------------
@@ -283,7 +285,7 @@ async def test_refused_formatting_does_not_cost_the_message(slept):
 async def test_a_restart_goes_on_where_it_stopped(tracker, monkeypatch, slept):
     users = ["100", "101", "102"]
     monkeypatch.setattr(auth, "authorized", set(users))
-    give_resets(tracker, users)
+    campaign = give_resets(tracker, users)
     gate = asyncio.Event()
 
     class Stuck(FakeBot):
@@ -296,7 +298,7 @@ async def test_a_restart_goes_on_where_it_stopped(tracker, monkeypatch, slept):
     broadcast.kick(first)
     task = broadcast._task
     for _ in range(500):
-        if first.sent:
+        if tracker.get_reset_campaign(campaign)["sent"]:  # sent and noted, not only sent
             break
         await asyncio.sleep(0.01)
     task.cancel()  # what on_shutdown does with runtime.background_tasks
@@ -543,11 +545,11 @@ async def test_the_limit_reached_answer_offers_the_reset(tracker):
     message = make_message("hi", chat_id=42)
     await check(handler, message, {})
     text, buttons = last(message.answer)
-    assert "50/50 for 30 days" in text and "Contact admin" in text and buttons == {}
+    assert "50/50 for 30 days" in text and "go on from" in text and buttons == {"🙋 Ask for more": "usage_ask"}
     give_resets(tracker, resets=2)
     await check(handler, message, {})
     text, buttons = last(message.answer)
-    assert "2 limit resets" in text and buttons == {"🎟 Use a limit reset": "usage_reset"} and len(text) <= 200
+    assert "2 limit resets" in text and buttons == {"🎟 Use a limit reset": "usage_reset", "🙋 Ask for more": "usage_ask"} and len(text) <= 200
     handler.assert_not_awaited()
     assert tracker.use_reset(USER, 2)
     data = {}

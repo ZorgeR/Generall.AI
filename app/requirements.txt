@@ -11,7 +11,7 @@ elevenlabs>=0.3.0
 pydub>=0.25.1 # winget install ffmpeg
 audioop-lts>=0.2.2; python_version >= "3.13"
 ffmpeg-downloader # ffdl install --add-path
-requests>=2.31.0
+requests>=2.32.2
 beautifulsoup4>=4.12.0
 pytz>=2024.1
 faiss-cpu>=1.7.4

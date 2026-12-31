@@ -44,6 +44,7 @@ from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+import content_log
 from bot import timezones
 from bot.auth import auth
 from bot.settings import UserSettings
@@ -104,12 +105,12 @@ def session_manager() -> Any | None:
     try:
         from secure_container import sessions
     except Exception as e:  # noqa: BLE001 - no Docker SDK or no sessions module: sessions are off
-        logger.debug("Sandbox sessions unavailable: %s", e)
+        logger.debug("Sandbox sessions unavailable: %s", content_log.error(e))
         return None
     try:
         return sessions.get_manager()
     except Exception as e:  # noqa: BLE001
-        logger.warning("Sandbox session manager lookup failed: %s", e)
+        logger.warning("Sandbox session manager lookup failed: %s", content_log.error(e))
         return None
 
 
@@ -253,7 +254,7 @@ def _gather(manager: Any, user_id: str, admin: bool) -> SandboxView:
         try:
             server = manager.server_status() or {}
         except Exception as e:  # noqa: BLE001 - the user part of the page still works
-            logger.warning("Sandbox server status failed: %s", e)
+            logger.warning("Sandbox server status failed: %s", content_log.error(e))
             server = {"error": str(e)}
     return SandboxView(
         status=status if isinstance(status, dict) else {},
@@ -501,7 +502,7 @@ async def _edit_warning(bot: Bot, user_id: str, message_id: int, text: str) -> N
         await bot.edit_message_text(chat_id=int(user_id), message_id=message_id, text=text)
     except Exception as e:  # noqa: BLE001 - deleted, too old, chat gone
         if not is_not_modified(e):
-            logger.warning("Could not update the sandbox warning of %s: %s", user_id, e)
+            logger.warning("Could not update the sandbox warning of %s: %s", user_id, content_log.error(e))
 
 
 async def _settle_warning(bot: Bot, user_id: str, text: str, *, skip_message_id: int | None = None) -> None:
@@ -524,7 +525,7 @@ async def send_warning(bot: Bot, warning: dict) -> None:
         zone = await asyncio.to_thread(_user_zone, user_id)
         sent = await bot.send_message(chat_id=chat_id, text=warning_text(kinds, closes, zone), reply_markup=warning_keyboard())
     except Exception as e:  # noqa: BLE001
-        logger.warning("Could not send the sandbox closing warning to %s: %s", user_id, e)
+        logger.warning("Could not send the sandbox closing warning to %s: %s", user_id, content_log.error(e))
         return
     _warnings[user_id] = ClosingWarning(message_id=sent.message_id, closes_at=closes, kinds=kinds)
 
@@ -534,7 +535,7 @@ async def reaper_tick(bot: Bot, manager: Any) -> None:
     try:
         stopped = await asyncio.to_thread(manager.reap_idle)
     except Exception as e:  # noqa: BLE001
-        logger.warning("Sandbox reaper: reap_idle failed: %s", e)
+        logger.warning("Sandbox reaper: reap_idle failed: %s", content_log.error(e))
         stopped = []
     closed: dict[str, list[str]] = {}
     for entry in stopped or []:
@@ -554,7 +555,7 @@ async def reaper_tick(bot: Bot, manager: Any) -> None:
     try:
         due = await asyncio.to_thread(due_warnings)
     except Exception as e:  # noqa: BLE001
-        logger.warning("Sandbox reaper: due_warnings failed: %s", e)
+        logger.warning("Sandbox reaper: due_warnings failed: %s", content_log.error(e))
         return
     for warning in due or []:
         if isinstance(warning, dict):
@@ -576,7 +577,7 @@ async def cleanup_stale(manager: Any) -> None:
     try:
         removed = await asyncio.wait_for(asyncio.to_thread(manager.cleanup_stale), CLEANUP_TIMEOUT)
     except Exception as e:  # noqa: BLE001 - incl. the timeout: startup goes on
-        logger.warning("Sandbox cleanup at startup failed: %s", e)
+        logger.warning("Sandbox cleanup at startup failed: %s", content_log.error(e))
         return
     if removed:
         logger.info("Removed %s leftover sandbox container(s)", removed)
@@ -590,7 +591,7 @@ async def shutdown_sessions(manager: Any | None = None) -> None:
     try:
         await asyncio.wait_for(asyncio.to_thread(manager.shutdown_all), SHUTDOWN_TIMEOUT)
     except Exception as e:  # noqa: BLE001
-        logger.warning("Sandbox shutdown failed: %s", e)
+        logger.warning("Sandbox shutdown failed: %s", content_log.error(e))
 
 
 # ---------------------------------------------------------------------------
@@ -601,7 +602,7 @@ async def _answer(callback: CallbackQuery, text: str | None = None) -> None:
     try:
         await callback.answer(text)
     except Exception as e:  # noqa: BLE001
-        logger.debug("Could not answer the sandbox button: %s", e)
+        logger.debug("Could not answer the sandbox button: %s", content_log.error(e))
 
 
 @router.message(F.text, Command("sandbox"))
@@ -622,7 +623,7 @@ async def _remove_buttons(bot: Bot, message: Message) -> None:
         await bot.edit_message_reply_markup(chat_id=message.chat.id, message_id=message.message_id, reply_markup=None)
     except Exception as e:  # noqa: BLE001
         if not is_not_modified(e):
-            logger.debug("Could not remove the warning buttons: %s", e)
+            logger.debug("Could not remove the warning buttons: %s", content_log.error(e))
 
 
 async def _warning_button(callback: CallbackQuery, bot: Bot, message: Message, manager: Any, user_id: str) -> None:
@@ -639,7 +640,7 @@ async def _warning_button(callback: CallbackQuery, bot: Bot, message: Message, m
         try:
             status = await asyncio.to_thread(manager.status, user_id)
         except Exception as e:  # noqa: BLE001 - decide without it: the current warning still extends
-            logger.warning("Sandbox status of %s failed: %s", user_id, e)
+            logger.warning("Sandbox status of %s failed: %s", user_id, content_log.error(e))
     zone = await asyncio.to_thread(_user_zone, user_id)
     gone = manager is None or (isinstance(status, dict) and not running_kinds(status))
     current = closes_at(status) if isinstance(status, dict) else None

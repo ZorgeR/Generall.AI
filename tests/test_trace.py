@@ -107,7 +107,7 @@ def test_trace_counts_openai_chat_usage():
 
 
 def test_usage_added_after_the_turn_was_recorded_goes_to_the_late_hook_once():
-    """bot.agent_runner.record_late_usage sets ``on_late_usage`` once the turn's usage was stored: each
+    """``settle`` (bot.agent_runner.record_usage) sets ``on_late_usage`` once the turn's usage was stored: each
     later addition (a call that went on in the background) is handed over with exactly its own counts,
     still accumulated as before; a failing hook never breaks the caller."""
     trace = ToolTrace()

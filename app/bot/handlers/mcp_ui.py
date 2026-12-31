@@ -52,6 +52,7 @@ from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+import content_log
 from bot import mcp_store, oauth_flow
 from bot.auth import auth
 from bot.ui import answer_md, delete_quietly, edit_md, escape_markdown
@@ -128,7 +129,7 @@ async def refresh_admin_servers() -> None:
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001 - the bot runs without the admin tools
-        logger.warning("Refreshing the MCP admin servers failed: %s", e)
+        logger.warning("Refreshing the MCP admin servers failed: %s", content_log.error(e))
 
 
 # ---- rendering ------------------------------------------------------------------------------
@@ -351,7 +352,7 @@ async def mcp_button(callback: CallbackQuery, user_id: str) -> None:
     try:
         await callback.answer()
     except Exception as e:  # noqa: BLE001 - an old query; the action still happens
-        logger.debug("Could not answer the mcp button: %s", e)
+        logger.debug("Could not answer the mcp button: %s", content_log.error(e))
     if not isinstance(callback.message, Message):
         return
     message = callback.message

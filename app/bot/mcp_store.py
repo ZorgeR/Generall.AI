@@ -70,6 +70,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+import content_log
 from bot.config import config
 
 logger = logging.getLogger(__name__)
@@ -201,18 +202,26 @@ def check_public_host(url: str) -> None:
     """
     parts = urlsplit(str(url or ""))
     host = (parts.hostname or "").lower()
-    if not host or _is_local_host(host):
-        raise ValueError(NOT_PUBLIC)
     try:
         port = parts.port or (80 if parts.scheme == "http" else 443)
     except ValueError:
         port = 443
     try:
-        addresses = _resolve(host, port)
+        public_addresses(host, port)
     except (OSError, UnicodeError):
         return
+
+
+def public_addresses(host: str, port: int) -> list[str]:
+    """What ``host`` resolves to, ValueError when any of it is not public (or the host is a local
+    name). ``OSError`` / ``UnicodeError`` when it does not resolve. Blocking (DNS)."""
+    host = str(host or "").lower()
+    if not host or _is_local_host(host):
+        raise ValueError(NOT_PUBLIC)
+    addresses = _resolve(host, port)
     if any(not _is_public_address(address) for address in addresses):
         raise ValueError(NOT_PUBLIC)
+    return addresses
 
 
 def _resolve(host: str, port: int) -> list[str]:
@@ -258,7 +267,7 @@ def normalize(raw: Any, *, admin: bool = False) -> dict | None:
         url = validate_url(raw.get("url", ""), admin=True)
         transport = validate_transport(raw.get("transport"))
     except ValueError as e:
-        logger.warning("Skipping MCP server entry %r: %s", raw.get("name"), e)
+        logger.warning("Skipping MCP server entry %r: %s", raw.get("name"), str(e))
         return None
     headers = raw.get("headers")
     tools = raw.get("tools")
@@ -324,7 +333,7 @@ def _read_json(path: Path, *, no_follow: bool = False) -> Any:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     except Exception as e:  # noqa: BLE001 - a broken file must not break every turn
-        logger.error("Could not read MCP servers from %s: %s", path, e)
+        logger.error("Could not read MCP servers from %s: %s", path, content_log.error(e))
         return None
 
 
@@ -385,7 +394,7 @@ def _migrate(user_id: str, path: Path) -> None:
         try:
             _write_user_file(path, [], {})
         except OSError as e:
-            logger.warning("Could not create the MCP file of %s (%s): %s", user_id, path, e)
+            logger.warning("Could not create the MCP file of %s (%s): %s", user_id, path, content_log.error(e))
         return
     data, problem = None, None
     try:
@@ -399,7 +408,7 @@ def _migrate(user_id: str, path: Path) -> None:
     except FileNotFoundError:
         pass
     except OSError as e:
-        logger.warning("Moved the MCP servers of %s but could not delete %s: %s (it is never read again)", user_id, legacy, e)
+        logger.warning("Moved the MCP servers of %s but could not delete %s: %s (it is never read again)", user_id, legacy, content_log.error(e))
     if problem:
         logger.warning("The MCP servers of %s in %s could not be read (%s): not moved, the file was deleted; "
                        "the servers have to be added again", user_id, legacy, problem)
@@ -495,7 +504,7 @@ def _read_cache(path: Path) -> dict[str, dict]:
         entries = data.get("servers") if isinstance(data, dict) else []
         return {str(e["name"]): e for e in entries if isinstance(e, dict) and e.get("name")}
     except Exception as e:  # noqa: BLE001
-        logger.error("Could not read the MCP tool cache %s: %s", path, e)
+        logger.error("Could not read the MCP tool cache %s: %s", path, content_log.error(e))
         return {}
 
 
@@ -638,7 +647,7 @@ def record_error(user_id: str, server: dict, error: str | None) -> None:
             stored["error"] = error
             _write_user_file(path, servers, oauth_admin)
     except Exception as e:  # noqa: BLE001
-        logger.warning("Could not record the MCP error of %s for %s: %s", server.get("name"), user_id, e)
+        logger.warning("Could not record the MCP error of %s for %s: %s", server.get("name"), user_id, content_log.error(e))
 
 
 # ---- the encryption key ------------------------------------------------------------------
@@ -725,7 +734,7 @@ def _read_key_file() -> str | None:
     except FileNotFoundError:
         return None
     except (OSError, UnicodeError) as e:
-        logger.error("Could not read %s: %s", path, e)
+        logger.error("Could not read %s: %s", path, content_log.error(e))
         return None
 
 
@@ -752,7 +761,7 @@ def _create_key_file() -> str | None:
         finally:
             os.unlink(tmp)
     except OSError as e:
-        logger.error("Could not store a generated key in %s: %s", path, e)
+        logger.error("Could not store a generated key in %s: %s", path, content_log.error(e))
         return None
     return key.decode("ascii")
 
@@ -860,7 +869,7 @@ def read_oauth(user_id: str, server: dict) -> dict:
         entry = oauth_admin.get(server["name"]) if server.get("admin") else (stored or {}).get("oauth")
         return _open_entry(user_id, bind, entry)
     except Exception as e:  # noqa: BLE001 - signed out, never an error for the user
-        logger.warning("Could not read the MCP sign-in of %s for %s: %s", user_id, server.get("name"), e)
+        logger.warning("Could not read the MCP sign-in of %s for %s: %s", user_id, server.get("name"), content_log.error(e))
         return _open_entry(user_id, server, None)
 
 
@@ -950,7 +959,7 @@ def mark_signin_needed(user_id: str, server: dict) -> None:
             record_error(user_id, server, SIGN_IN_NEEDED)
         write_oauth(user_id, server, needs_signin=True)
     except Exception as e:  # noqa: BLE001
-        logger.warning("Could not mark the MCP sign-in of %s for %s as needed: %s", user_id, server.get("name"), e)
+        logger.warning("Could not mark the MCP sign-in of %s for %s as needed: %s", user_id, server.get("name"), content_log.error(e))
 
 
 # ---- rendering helpers (no secrets) -------------------------------------------------------

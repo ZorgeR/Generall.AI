@@ -1,4 +1,5 @@
-"""Notifications the admin causes: a bonus (one user) and limit resets (one user or everyone).
+"""Notifications outside a conversation: a bonus or a limit notice (one user, ``deliver``) and limit
+resets (one user or everyone).
 
 Telegram's limits (https://core.telegram.org/bots/faq, "My bot is hitting limits"): about 30 bulk
 messages per second for the whole bot, one per second in a chat, 20 per minute in a group. Past
@@ -31,6 +32,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
 
+import content_log
 from bot import runtime, timezones
 from bot.auth import auth
 from bot.jobs import user_zone
@@ -80,17 +82,17 @@ async def deliver(bot: Bot, user_id: str, text: str, *, entities: list[MessageEn
         except (TelegramNetworkError, TelegramServerError) as e:
             delay = next(retries, None)
             if delay is None:
-                logger.warning("Could not notify %s: %s", user_id, e)
+                logger.warning("Could not notify %s: %s", user_id, content_log.error(e))
                 return FAILED
             await asyncio.sleep(delay)
         except TelegramAPIError as e:
             if entities and isinstance(e, TelegramBadRequest) and "entit" in str(e).lower():
                 entities = None  # formatting this bot may not send: the words matter more
                 continue
-            logger.warning("Could not notify %s: %s", user_id, e)
+            logger.warning("Could not notify %s: %s", user_id, content_log.error(e))
             return FAILED
-        except Exception:  # noqa: BLE001 - one user must not stop the others
-            logger.exception("Could not notify %s", user_id)
+        except Exception as e:  # noqa: BLE001 - one user must not stop the others
+            logger.error("Could not notify %s: %s", user_id, content_log.error(e))
             return FAILED
 
 
@@ -131,7 +133,7 @@ async def show_report(bot: Bot, campaign_id: int) -> None:
         )
     except TelegramAPIError as e:
         if not is_not_modified(e):
-            logger.warning("Could not update the report of campaign %s: %s", campaign_id, e)
+            logger.warning("Could not update the report of campaign %s: %s", campaign_id, content_log.error(e))
 
 
 async def _notify(bot: Bot, notice: dict[str, Any]) -> str:
@@ -173,8 +175,8 @@ async def _run(bot: Bot) -> None:
         while _more:
             _more = False
             await _send_pending(bot)
-    except Exception:  # noqa: BLE001 - what is left stays in the outbox for the next kick or start
-        logger.exception("Sending the notifications stopped")
+    except Exception as e:  # noqa: BLE001 - what is left stays in the outbox for the next kick or start
+        logger.error("Sending the notifications stopped: %s", content_log.error(e))
 
 
 def kick(bot: Bot) -> None:

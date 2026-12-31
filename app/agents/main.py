@@ -2,7 +2,9 @@ import anthropic
 from openai import OpenAI
 import os
 import asyncio
+import contextlib
 import contextvars
+import logging
 import time
 from dotenv import load_dotenv
 from .file_ops import FileOperations
@@ -18,6 +20,9 @@ from .web_tools import WebTools
 from .document_tools import DocumentTools
 from .widget_tools import WidgetTools, widgets_available
 from .embeddings import ConversationEmbeddings
+import content_log
+import safe_files
+from bot.spend import BudgetError
 from stats import stats_tracker
 from tavily import TavilyClient
 from typing import Dict, Any, Literal
@@ -69,6 +74,8 @@ import re as _re
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 max_agent_tools_iterations = os.getenv("MAX_AGENT_TOOLS_ITERATIONS")
 max_agent_critique_iterations = os.getenv("MAX_AGENT_CRITIQUE_ITERATIONS")
 
@@ -81,7 +88,7 @@ def _env_seconds(name: str, default: float) -> float:
     try:
         return max(0.0, float(raw))
     except ValueError:
-        print(f"WARNING: {name}={raw!r} is not a number of seconds; using {default:g}")
+        logger.warning("%s=%r is not a number of seconds; using %g", name, raw, default)
         return default
 
 
@@ -115,6 +122,24 @@ USER_MESSAGE_OPEN = "<user_message"  # the first text block of a user message th
 BOT_NOTICE_TEMPLATE = "<bot_notice>\n{}\n</bot_notice>"
 SENT_WHILE_WORKING = "\n\n[Sent while I was working]\n"  # memory files: the user's messages the turn read mid-way
 
+# The notices of the forced final call (AgentAnthropic.generate_response): out of tool calls, or out of money.
+LIMIT_NOTICE = (
+    "SYSTEM NOTICE: You have reached the maximum iteration limit for this request. "
+    "You must now provide your final response immediately. "
+    "Compile all data, findings, and results you have gathered so far into a complete answer. "
+    "Do NOT call any tools. Your next message will be sent directly to the user. "
+    "If the task is not fully complete, summarize what was done and what remains, so user can ask you to continue if needed."
+)
+BUDGET_NOTICE = (
+    "SYSTEM NOTICE: You have to stop here: {why}. "
+    "You must now provide your final response immediately, from what you have gathered so far. "
+    "Do NOT call any tools. Say in one sentence that you stopped because {why} and that /usage shows the details; "
+    "if the task is not complete, say what was done and what remains. Do not offer to continue right away."
+)
+
+MEMORY_FILE_MAX_BYTES = 32 * 1024 * 1024  # a larger conversation or short-term memory file is not one the bot wrote
+TOPIC_MAX_BYTES = 160  # of the topic in a conversation's file name (file systems stop at 255 for the whole name)
+
 # Anthropic config (model names and request options live in models.py)
 anthropic_api_key = os.getenv("ANTHROPIC_API_KEY")
 anthropic_client = anthropic.AsyncAnthropic(api_key=anthropic_api_key)
@@ -141,7 +166,7 @@ def log_input_transformations(response) -> None:
         described = ", ".join(
             f"{getattr(e, 'type', '?')}/{getattr(e, 'reason', '?')} at {getattr(e, 'path', '?')}" for e in entries[:5]
         )
-        print(f"WARNING: the API changed {len(entries)} thinking block(s) in the request: {described}")
+        logger.warning("The API changed %d thinking block(s) in the request: %s", len(entries), described)
 
 
 # ---- automatic recovery inside the loop --------------------------
@@ -173,6 +198,21 @@ def transient_reason(error: BaseException) -> str:
     if isinstance(error, anthropic.APIConnectionError):
         return "a network error"
     return "a provider error"
+
+
+def stopped_usage(stream) -> dict | None:
+    """The usage of a streamed call that was cut off: what it had read and written until then is paid
+    for. The API counts the output only at the end of a message, so until then it is estimated."""
+    try:
+        message = stream.current_message_snapshot
+        usage = message.usage
+        written = sum(prompt_content.estimate_block_tokens(block.model_dump()) for block in message.content)
+    except Exception:  # noqa: BLE001 - nothing had arrived yet (the SDK asserts), or a stream without a snapshot
+        return None
+    return {
+        "input_tokens": usage.input_tokens, "output_tokens": max(usage.output_tokens or 0, written),
+        "cache_read_input_tokens": usage.cache_read_input_tokens, "cache_creation_input_tokens": usage.cache_creation_input_tokens,
+    }
 
 
 def retry_delay(error: BaseException, default: float) -> float:
@@ -260,7 +300,7 @@ def with_messages_read(question: str, inbox) -> str:
     try:
         texts = list(inbox.drained_user_texts or []) if inbox is not None else []
     except Exception as e:  # noqa: BLE001 - the inbox is the bot's
-        print(f"WARNING: could not read the messages sent during the turn: {e}")
+        logger.warning("Could not read the messages sent during the turn: %s", content_log.error(e))
         texts = []
     texts = [str(t).strip() for t in texts if str(t or "").strip()]
     if not texts:
@@ -301,6 +341,13 @@ def notice_messages(model: str, user_message: dict, notices: list[str]) -> list[
     return []
 
 
+def topic_file_name(timestamp: str, topic: str) -> str:
+    """The name of a conversation's file. The topic is the model's own text: anything that is not
+    part of a plain file name becomes "_", so it cannot name another folder or fail the save."""
+    safe = _re.sub(r"[^\w .,'()+-]", "_", topic).encode("utf-8")[:TOPIC_MAX_BYTES].decode("utf-8", "ignore").strip()
+    return f"conversation_{timestamp}_{safe or 'general'}.json"
+
+
 def _retrieve_result(task: asyncio.Task) -> None:
     """Done callback of a call cancelled with its turn: read the outcome so asyncio does not log it."""
     if not task.cancelled():
@@ -310,7 +357,7 @@ def _retrieve_result(task: asyncio.Task) -> None:
 # Streaming config: on by default (STREAMING_ENABLED=false turns the drafts off); bot/config.py
 # reads the same variable for the Telegram side, so the two defaults must agree.
 streaming_enabled = os.getenv("STREAMING_ENABLED", "true").lower() == "true"
-print(f"Agent streaming_enabled: {streaming_enabled} (env: {os.getenv('STREAMING_ENABLED', 'not set')})")
+logger.info("Draft streaming: %s (STREAMING_ENABLED=%s)", "on" if streaming_enabled else "off", os.getenv("STREAMING_ENABLED", "not set"))
 
 # Appended to every system prompt so the model knows how its answer is rendered
 # (bot/rich.py). Rich messages are Telegram's native GitHub-flavored Markdown.
@@ -384,6 +431,9 @@ class AgentAnthropic:
         self.thinking = False
         self.max_tool_result_chars = None  # tool results are cut to this before the model sees them
         self.limit_reached = False     # the last generate_response ran out of tool budget (bot offers Continue)
+        self.spend = None              # bot.spend TurnSpend: the money side of the turn, shared with subagents; None = no limits
+        self.budget_reached = False    # the last generate_response was cut short because the money is used up (no Continue)
+        self.trace = None              # agents.trace.ToolTrace of the running generate_response (the judge's usage)
         self.extra_providers = []      # [(provider, blocking)] added with register_provider
         self.on_recovery = None        # optional coroutine(note): told about every automatic retry (the status line)
         self.history_edited = False    # a request only went through without its thinking blocks: the stored prefix is stale
@@ -446,22 +496,25 @@ You can suggest assistant to use a tools, if you think that it's necessary, the 
             
             critique_context.append({"role": "user", "content": message_history})
 
-            critique_response = await asyncio.to_thread(
-                openai_client.beta.chat.completions.parse,
-                model=OPENAI_MODEL,
-                messages=critique_context,
-                response_format=CritiqueResponse,
-                **openai_reasoning_options(OPENAI_MODEL),
-            )
-            if trace is not None:
-                trace.add_usage(getattr(critique_response, "usage", None), model=OPENAI_MODEL)
+            def ask():
+                answer = openai_client.beta.chat.completions.parse(
+                    model=OPENAI_MODEL,
+                    messages=critique_context,
+                    response_format=CritiqueResponse,
+                    **openai_reasoning_options(OPENAI_MODEL),
+                )
+                if trace is not None:  # here, not after the await: a stopped turn pays for this call too
+                    trace.add_usage(getattr(answer, "usage", None), model=OPENAI_MODEL)
+                return answer
+
+            critique_response = await asyncio.to_thread(ask)
 
             critique = critique_response.choices[0].message.content.strip()
             
             # Parse into model CritiqueResponse
             critique_response = CritiqueResponse.model_validate_json(critique)
 
-            print(f"\nCritique: {critique_response}")
+            logger.info("Critique for %s: rewrite=%s, %s", self.user_id, critique_response.need_rewrite_answer, content_log.show(critique))
 
             # Only return non-empty critiques that actually found issues
             if critique_response.need_rewrite_answer:
@@ -469,7 +522,7 @@ You can suggest assistant to use a tools, if you think that it's necessary, the 
             return None
             
         except Exception as e:
-            print(f"Error in critique: {str(e)}")
+            logger.warning("Critique for %s failed: %s", self.user_id, content_log.error(e))
             return None
 
     async def judge_response(self, question: str, answer: str) -> bool:
@@ -515,11 +568,15 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
                 system="You are AI assistant as a judge, and you must respond with ONLY 'Yes' or 'No'. You task is to judge if the response is complete and correct and relevant to the user question."
             )
 
-            judge_decision = anthropic_text(response).strip().lower()
-            return judge_decision.startswith("yes")
+            if self.trace is not None:
+                self.trace.add_usage(getattr(response, "usage", None), model=self.model)
+
+            accepted = anthropic_text(response).strip().lower().startswith("yes")
+            logger.info("Judge for %s: %s", self.user_id, "accepted" if accepted else "not complete")
+            return accepted
 
         except Exception as e:
-            print(f"Error in judge: {str(e)}")
+            logger.warning("Judge for %s failed: %s", self.user_id, content_log.error(e))
             return True
 
     def register_provider(self, provider, *, blocking: bool = False) -> None:
@@ -576,11 +633,22 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
         return plain + len({toolset_of(b) for b in tool_blocks if toolset_of(b)})
 
     async def execute_tool(self, tool_name: str, tool_args: Dict[str, Any]) -> str:
+        """Run one tool call. With ``spend`` an expensive one first gets its expected cost set aside,
+        until the call has really ended (in the background too: it is this same coroutine); one there
+        is no money for is not started and counts as no action, its result says why."""
+        hold = None
+        if self.spend is not None:
+            try:
+                hold = self.spend.hold(tool_name, tool_args)
+            except BudgetError as e:
+                return str(e)
+        with hold or contextlib.nullcontext():
+            if self.user_id:
+                stats_tracker.track_tool_used(self.user_id, tool_name)
+            return await self._route_tool(tool_name, tool_args)
+
+    async def _route_tool(self, tool_name: str, tool_args: Dict[str, Any]) -> str:
         """Execute a tool by routing to the appropriate tool provider"""
-        # Track tool usage
-        if self.user_id:
-            stats_tracker.track_tool_used(self.user_id, tool_name)
-        
         # Async providers are awaited; synchronous providers (network / Docker calls) run in a
         # worker thread so one user's tool call never stalls the event loop for everyone else.
         if self.file_ops and tool_name in [t["name"] for t in self.file_ops.tools_schema]:
@@ -652,14 +720,14 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
                 if bare is None:
                     raise  # not about stale thinking, already stripped, or nothing to strip
                 kwargs, stripped, self.history_edited = bare, True, True
-                print(f"WARNING: the API refused the stored thinking blocks ({e}); retrying without them")
+                logger.warning("The API refused the stored thinking blocks (%s); retrying without them", content_log.error(e))
                 await self._recovering("Retrying without the stored thinking blocks")
             except anthropic.APIError as e:
                 if retries >= len(STREAM_RETRY_DELAYS) or not is_transient_error(e):
                     raise
                 delay = retry_delay(e, STREAM_RETRY_DELAYS[retries])
                 retries += 1
-                print(f"WARNING: API call failed ({e}); retry {retries}/{len(STREAM_RETRY_DELAYS)} in {delay:g}s")
+                logger.warning("API call failed (%s); retry %d/%d in %gs", content_log.error(e), retries, len(STREAM_RETRY_DELAYS), delay)
                 await self._recovering(f"Retrying after {transient_reason(e)} ({retries}/{len(STREAM_RETRY_DELAYS)})")
                 await asyncio.sleep(delay)
 
@@ -684,7 +752,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            print(f"WARNING: recovery hook failed: {e}")
+            logger.warning("Recovery hook failed: %s", content_log.error(e))
 
     async def _stream_once(self, kwargs: dict, on_event=None):
         """One attempt of the streamed call; returns the final message.
@@ -701,41 +769,45 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
             except anthropic.BadRequestError as e:
                 if not is_binding_refusal(e):
                     raise
-                print(f"WARNING: the thinking-binding beta was refused, continuing without it: {e}")
+                logger.warning("The thinking-binding beta was refused, continuing without it: %s", content_log.error(e))
                 _thinking_binding_refused = True
             else:
                 log_input_transformations(response)
                 return response
         return await self._consume_stream(self.client.messages.stream(**kwargs), on_event)
 
-    @staticmethod
-    async def _consume_stream(manager, on_event=None):
+    async def _consume_stream(self, manager, on_event=None):
         async with manager as stream:
-            if on_event is not None:
-                async for event in stream:
-                    await on_event(event)
-            return await stream.get_final_message()
+            try:
+                if on_event is not None:
+                    async for event in stream:
+                        await on_event(event)
+                return await stream.get_final_message()
+            except asyncio.CancelledError:  # Stop, /cancel or the turn's deadline
+                if self.trace is not None:
+                    self.trace.add_usage(stopped_usage(stream), model=self.model)
+                raise
 
     # ---- live turns: the inbox and the background host ------------------------------------
     def _user_waiting(self) -> bool:
         try:
             return bool(self.inbox is not None and self.inbox.has_user_messages())
         except Exception as e:  # noqa: BLE001 - the inbox is the bot's; it never fails a tool call
-            print(f"WARNING: inbox.has_user_messages failed: {e}")
+            logger.warning("inbox.has_user_messages failed: %s", content_log.error(e))
             return False
 
     def _inbox_pending(self) -> bool:
         try:
             return bool(self.inbox is not None and self.inbox.has_pending())
         except Exception as e:  # noqa: BLE001
-            print(f"WARNING: inbox.has_pending failed: {e}")
+            logger.warning("inbox.has_pending failed: %s", content_log.error(e))
             return False
 
     def _can_adopt(self) -> bool:
         try:
             return bool(self.background is not None and self.background.can_adopt())
         except Exception as e:  # noqa: BLE001
-            print(f"WARNING: background.can_adopt failed: {e}")
+            logger.warning("background.can_adopt failed: %s", content_log.error(e))
             return False
 
     def _adopt(self, task: asyncio.Task, block, started_wall: float) -> str | None:
@@ -746,7 +818,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
                 started=started_wall, max_chars=self.max_tool_result_chars,
             )
         except Exception as e:  # noqa: BLE001 - the call simply stays in the foreground
-            print(f"WARNING: could not move {block.name} to the background: {e}")
+            logger.warning("Could not move %s to the background: %s", block.name, content_log.error(e))
             return None
         return str(task_id) if task_id else None
 
@@ -781,7 +853,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
             return listen
         error = listener.exception()
         if error is not None:
-            print(f"WARNING: inbox.wait failed, polling instead: {error}")
+            logger.warning("inbox.wait failed, polling instead: %s", content_log.error(error))
             return False
         if not self._inbox_pending():
             # woke with nothing pending (its own timeout, or an inbox that returns at once, e.g.
@@ -837,7 +909,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - a failing inbox must not end the turn
-            print(f"WARNING: inbox.drain failed: {e}")
+            logger.warning("inbox.drain failed: %s", content_log.error(e))
             return []
         out = []
         for block in blocks or []:
@@ -889,10 +961,11 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
             # cut before the model sees it, so the stored transcript holds exactly what was sent
             if blocks is not None:
                 content_value = prompt_content.cap_blocks(blocks, self.max_tool_result_chars)
-                print(f"Tool name: {name}\nTool result: {cap_text(text, self.max_tool_result_chars)}")
             else:
                 content_value = cap_text(text, self.max_tool_result_chars)
-                print(f"Tool name: {name}\nTool result: {content_value}")
+            logger.info("Tool %s for %s %s%s, result %s", name, self.user_id, "failed" if is_error else "finished",
+                        f" after {call.duration:.1f}s" if call is not None else "",
+                        content_log.show(cap_text(text, self.max_tool_result_chars)))
             result = {"type": "tool_result", "tool_use_id": block.id, "content": content_value}
             if is_error:
                 result["is_error"] = True
@@ -915,6 +988,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001 - one broken tool must not kill the turn
+                logger.warning("Tool %s for %s raised %s", block.name, self.user_id, content_log.error(e))
                 raw, is_error = f"Error executing {block.name}: {e}", True
             results[index] = finish(block, raw, is_error, call)
             if refresh is not None:
@@ -934,7 +1008,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
                 note = f"moved to the background as {task_id}"
                 if call is not None:
                     call.done(note, ok=True)
-                print(f"Tool name: {block.name}\nTool result: {note} after {time.monotonic() - started:.1f}s")
+                logger.info("Tool %s for %s %s after %.1fs", block.name, self.user_id, note, time.monotonic() - started)
                 results[index] = {"type": "tool_result", "tool_use_id": block.id, "content": background_placeholder(task_id, started_wall)}
                 if refresh is not None:
                     await refresh(f"{block.name} {note}")
@@ -944,6 +1018,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
             except asyncio.CancelledError:  # the call cancelled itself: the turn was not stopped
                 raw, is_error = f"Error executing {block.name}: the call was cancelled", True
             except Exception as e:  # noqa: BLE001 - one broken tool must not kill the turn
+                logger.warning("Tool %s for %s raised %s", block.name, self.user_id, content_log.error(e))
                 raw, is_error = f"Error executing {block.name}: {e}", True
             results[index] = finish(block, raw, is_error, call)
             if refresh is not None:
@@ -955,7 +1030,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
                 try:
                     stats_tracker.track_tool_used(self.user_id, family)  # one quota unit per message
                 except Exception as e:  # noqa: BLE001 - accounting (SQLite locked) never fails the batch
-                    print(f"WARNING: could not record the {family} tool use for {self.user_id}: {e}")
+                    logger.warning("Could not record the %s tool use for %s: %s", family, self.user_id, content_log.error(e))
             failed = False
             for index, block in items:
                 if failed:
@@ -970,6 +1045,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001
+                    logger.warning("Tool %s for %s raised %s", tool_display_name(block), self.user_id, content_log.error(e))
                     raw, is_error = f"Error executing {tool_display_name(block)}: {e}", True
                 results[index] = finish(block, raw, bool(is_error), call)
                 failed = bool(is_error)
@@ -982,7 +1058,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:  # noqa: BLE001 - a convenience, never the turn's problem
-                    print(f"WARNING: {family} after_batch failed: {e}")
+                    logger.warning("%s after_batch failed: %s", family, content_log.error(e))
 
         plain: list = []
         toolsets: dict[str, list] = {}
@@ -1001,12 +1077,15 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
     async def generate_response(self, messages: list = [], prompt: str = "", system_role="", question: str = "", update_status=None, dialog_history: list = [], user_settings: dict = None, on_text_chunk=None, trace=None, budget=None) -> str:
         """Run the tool loop. ``system_role`` may be a string or a list of system blocks (with
         cache_control). ``budget`` (TurnBudget) bounds tool calls across the main agent and its
-        subagents; without it the tools.max_iteration setting applies. Returns (final_text, all
+        subagents; without it the tools.max_iteration setting applies. With ``self.spend`` the turn
+        also ends when the money is used up, looked at before every model call after the first: the
+        final call answers from what is there (``budget_reached``). Returns (final_text, all
         messages incl. the ones appended this turn, exactly as they were sent). Judge, critique
         and budget notices carry ``_ephemeral`` (legacy mode does not keep them)."""
         processed_messages = []
         system = system_role
-        self.limit_reached = False
+        self.limit_reached = self.budget_reached = False
+        self.trace = trace
         
         # Process messages to ensure proper format
         for msg in messages:
@@ -1049,8 +1128,14 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
         last_step_category = "initial"
         last_tool_name = ""
         reading_shown = False  # the status says "reading your message" for the call that reads it
-        
+        used_up = None  # why the money is used up, once it is
+
         for iteration in range(max_iterations):
+            if iteration:
+                used_up = await self._used_up()
+                if used_up:
+                    break
+
             # Sanitize empty text blocks
             for message in processed_messages:
                 if "content" in message:
@@ -1097,7 +1182,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
             # count against max_tokens, so the ceiling leaves room for reasoning and answer.
             api_kwargs.update(request_options_for(self.model, self.thinking))
             api_kwargs["max_tokens"] = max_tokens_for(self.model, self.thinking)
-            print(f"\nAgent iteration {iteration} ({'deep' if self.thinking else 'light'} thinking, max_tokens={api_kwargs['max_tokens']})")
+            started = time.monotonic()
 
             # Always stream: a large max_tokens is only allowed on streaming requests, and a
             # long turn can never trip the SDK's 10-minute non-streaming limit. Draft updates
@@ -1121,7 +1206,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
             response = await self._stream_message(api_kwargs, forward_event if forward else None)
             current_text = anthropic_text(response)
 
-            print("\nResponse:", response)
+            self._log_reply(iteration, response, current_text, time.monotonic() - started)
             if trace is not None:
                 trace.add_usage(getattr(response, "usage", None), model=self.model)
                 for block in response.content:
@@ -1133,8 +1218,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
                 if update_status:
                     last_step_category = "executing-tools"
                     await update_status(step=last_step_category, details="Executing tools", iteration=cicles, critique=critique)
-                print(f"\nExecuting tool call cycle: {cicles}")
-                
+
                 # Append the full assistant response, filtering to only API-accepted fields.
                 # Thinking blocks go back unchanged; empty text blocks are left out here (not
                 # later), so what is stored is what the next request sends.
@@ -1171,7 +1255,8 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
                 last_tool_name = tool_display_name(tool_blocks[-1]) if tool_blocks else last_tool_name
                 last_step_category = "executing-tools"
                 names = ", ".join(tool_display_name(b) for b in tool_blocks)
-                print(f"\nExecuting {len(tool_blocks)} tool(s): {names}")
+                logger.info("Running %d tool call(s) for %s (%d/%d used): %s", len(tool_blocks), self.user_id, budget.used, budget.limit,
+                            ", ".join(f"{tool_display_name(b)} {content_log.show(display_input(b))}" for b in tool_blocks))
 
                 async def refresh(details: str) -> None:
                     if update_status:
@@ -1209,21 +1294,24 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
                 self.limit_reached = True
             
             # If model stopped without tool use, we have a final text response
+            checks = [name for name, done in (("critique", critique), ("judge", judge))
+                      if user_settings.get(name).get("enabled") and done < int(user_settings.get(name).get("max_iteration"))]
+            if checks and await self._used_up():
+                checks = []  # an answer is there: no money for checking or rewriting it
+
             # Run critique if enabled
-            if user_settings.get("critique").get("enabled") and critique < int(user_settings.get("critique").get("max_iteration")):
+            if "critique" in checks:
                 last_step_category = "critique"
                 if update_status:
                     await update_status(step=last_step_category, details="Starting critique session", iteration=cicles, critique=critique)
                 # judged against what the user asked, the messages read mid-turn included
                 critique_answer = await self.critique_response(question=with_messages_read(question, self.inbox), answer=current_text, dialog_history=dialog_history, trace=trace)
-                print(f"\nCritique: {critique_answer}")
                 if critique_answer:
                     need_rewrite_answer = critique_answer.need_rewrite_answer
                     critique_details = critique_answer.critique_details
                     if need_rewrite_answer and critique < user_settings.get("critique").get("max_iteration"):
                         if update_status:
                             await update_status(step=last_step_category, details="Critiquing response", iteration=cicles, critique=critique)
-                        print(f"\nCritique iteration: {critique}")
                         critique += 1
                         if current_text:
                             processed_messages.append({
@@ -1239,7 +1327,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
                         continue
 
             # Run judge if enabled
-            if user_settings.get("judge").get("enabled") and judge < int(user_settings.get("judge").get("max_iteration")):
+            if "judge" in checks:
                 if update_status:
                     last_step_category = "judge"
                     await update_status(step=last_step_category, details="Judge evaluating response", iteration=cicles, critique=critique)
@@ -1266,10 +1354,16 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
             # Done - no more tool calls, critique, or judge needed
             processed_messages.append({"role": "assistant", "content": [{"type": "text", "text": current_text}]})
             return current_text, processed_messages
-        
-        # Iteration limit reached - ask model for a final compiled response
-        print(f"\nWarning: Agent reached the tool-call budget ({budget.limit}), requesting final response")
-        self.limit_reached = True
+        else:
+            used_up = await self._used_up()  # the last round may have used up the money too: then Continue is no way on
+
+        # Out of tool calls or out of money - ask model for a final compiled response
+        if used_up:
+            logger.info("Turn of %s stops after %d tool call(s): %s", self.user_id, budget.used, used_up)
+            self.budget_reached = True
+        else:
+            logger.warning("Turn of %s reached the tool-call budget (%d), requesting the final response", self.user_id, budget.limit)
+            self.limit_reached = True
         processed_messages.append({
             "role": "assistant",
             "content": [{"type": "text", "text": current_text}] if current_text else [{"type": "text", "text": "Processing..."}],
@@ -1277,13 +1371,7 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
         })
         processed_messages.append({
             "role": "user",
-            "content": [{"type": "text", "text": (
-                "SYSTEM NOTICE: You have reached the maximum iteration limit for this request. "
-                "You must now provide your final response immediately. "
-                "Compile all data, findings, and results you have gathered so far into a complete answer. "
-                "Do NOT call any tools. Your next message will be sent directly to the user. "
-                "If the task is not fully complete, summarize what was done and what remains, so user can ask you to continue if needed."
-            )}],
+            "content": [{"type": "text", "text": BUDGET_NOTICE.format(why=used_up) if used_up else LIMIT_NOTICE}],
             "_ephemeral": True,
         })
         
@@ -1303,21 +1391,41 @@ Judge's decision (ONLY answer "Yes" or "No"):"""
             }
             if PROMPT_CACHING:
                 final_kwargs["cache_control"] = {"type": "ephemeral"}
+            started = time.monotonic()
             final_response = await self._stream_message(final_kwargs)
             if trace is not None:
                 trace.add_usage(getattr(final_response, "usage", None), model=self.model)
             final_text = anthropic_text(final_response)
+            self._log_reply("final", final_response, final_text, time.monotonic() - started)
             if final_text:
                 current_text = final_text
         except Exception as e:
-            print(f"Error getting final response: {str(e)}")
+            logger.warning("The final call for %s failed: %s", self.user_id, content_log.error(e))
         
         processed_messages.append({"role": "assistant", "content": [{"type": "text", "text": current_text}]})
         return current_text, processed_messages
 
+    async def _used_up(self) -> str | None:
+        """Why the turn must stop spending now (``TurnSpend.exhausted``), or None."""
+        return await self.spend.exhausted() if self.spend is not None else None
+
+    def _log_reply(self, iteration, response, text: str, seconds: float) -> None:
+        """One line per model reply: its shape and size (the text only with LOG_CONTENT)."""
+        usage = getattr(response, "usage", None)
+        logger.info(
+            "Reply to %s, iteration %s (%s, %s thinking): stop_reason=%s after %.1fs, tokens in %s, cached %s, out %s, text %s",
+            self.user_id, iteration, self.model, "deep" if self.thinking else "light", getattr(response, "stop_reason", None), seconds,
+            getattr(usage, "input_tokens", None), getattr(usage, "cache_read_input_tokens", None), getattr(usage, "output_tokens", None),
+            content_log.show(text),
+        )
+        if content_log.enabled():
+            for block in getattr(response, "content", None) or []:
+                if getattr(block, "type", None) == "thinking" and getattr(block, "thinking", ""):
+                    logger.info("Thinking of iteration %s: %s", iteration, content_log.show(block.thinking))
+
 
 class ChainOfThoughtAgent:
-    def __init__(self, model_type: str = "anthropic", model: str = ANTHROPIC_MODEL, user_id: str = "default", sender=None, user_settings: dict = None, message_thread_id: int = None, inbox=None, background=None):
+    def __init__(self, model_type: str = "anthropic", model: str = ANTHROPIC_MODEL, user_id: str = "default", sender=None, user_settings: dict = None, message_thread_id: int = None, inbox=None, background=None, spend=None):
         """
         Args:
             sender: bot.sender.ChatSender bound to the user's chat; tools use it to send
@@ -1328,12 +1436,15 @@ class ChainOfThoughtAgent:
             background: the user's ``BackgroundHost`` (bot/background.py): long tool calls are
                     handed to it, and the task tools (wait_for_tasks, list_tasks, cancel_task)
                     are offered. None = no background calls, no task tools.
+            spend: the turn's ``TurnSpend`` (bot/spend.py): the user's and everyone's budget in
+                    dollars. None = no limits.
         """
         self.model_type = model_type
         self.thread_id = message_thread_id
         self.sender = sender
         self.inbox = inbox
         self.background = background
+        self.trace = None  # the turn's ToolTrace, set by generate_response
 
         # Initialize tools
         self.user_id = user_id
@@ -1353,11 +1464,11 @@ class ChainOfThoughtAgent:
         
         # Create conversations directory
         self.conversations_path = Path("./data") / str(user_id) / "conversations"
-        self.conversations_path.mkdir(parents=True, exist_ok=True)
+        safe_files.ensure_dir(self.conversations_path)
         
         # Create short term memory directory
         self.short_term_memory_path = Path("./data") / str(user_id) / "short_term_memory"
-        self.short_term_memory_path.mkdir(parents=True, exist_ok=True)
+        safe_files.ensure_dir(self.short_term_memory_path)
         
         if model_type == "anthropic":
             # Mode: speed = the fast model runs the whole tool loop with
@@ -1369,6 +1480,7 @@ class ChainOfThoughtAgent:
             if self.mode == "speed":
                 model = ANTHROPIC_MODEL_FAST
             self.agent = AgentAnthropic(model, user_id=user_id)
+            self.agent.spend = spend
             self.agent.file_ops = self.file_ops
             self.agent.search_tools = self.search_tools
             self.agent.code_tools = self.code_tools
@@ -1437,6 +1549,13 @@ class ChainOfThoughtAgent:
         it holds them where they were read."""
         return with_messages_read(question, self.inbox)
 
+    def _count_fast_call(self, response=None, *, usage=None) -> None:
+        """Add a fast-model call made around the loop (classifier, quick answer, topic and summary,
+        transcript summary) to the turn's usage: it is paid like the loop's own calls."""
+        trace = getattr(self, "trace", None)
+        if trace is not None:
+            trace.add_usage(usage or getattr(response, "usage", None), model=ANTHROPIC_MODEL_FAST)
+
     async def _save_conversation(self, question: str, response: str, messages: list):
         """Save conversation summary and full history"""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1462,7 +1581,9 @@ Response: {response}"""
             max_tokens=ANTHROPIC_MAX_TOKENS_FAST_SHORT
         )
         topic_response, summary_response = await asyncio.gather(topic_task, summary_task)
-        
+        self._count_fast_call(topic_response)
+        self._count_fast_call(summary_response)
+
         topic = anthropic_text(topic_response).strip()
         summary = anthropic_text(summary_response).strip()
         # Embedded after the summary exists, so topic and summary are part of the vector text at once
@@ -1487,11 +1608,15 @@ Response: {response}"""
             "full_history": prompt_content.strip_media(messages),  # pictures stay in the transcript, not here
         }
         
-        file_path = self.conversations_path / f"conversation_{timestamp}_{topic}.json"
-        with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(conversation_data, f, indent=2, ensure_ascii=False)
-        
+        await asyncio.to_thread(self._write_memory, self.conversations_path / topic_file_name(timestamp, topic), conversation_data)
+
         return summary
+
+    @staticmethod
+    def _write_memory(path: Path, value) -> None:
+        """Write one memory file. The folder is made real again first: the sandbox can replace it."""
+        safe_files.ensure_dir(path.parent)
+        safe_files.write_json(path, value)
 
     def _get_memory_filename(self, base_name: str) -> str:
         """Get topic-specific or default filename for memory files"""
@@ -1499,21 +1624,31 @@ Response: {response}"""
             return f"topic_{self.thread_id}_{base_name}"
         return base_name
 
+    def _read_memory(self, base_name: str) -> list[dict]:
+        """The messages of a short-term memory file, [] when there is none. The sandbox can write
+        here: a link, a FIFO, a broken file or an entry that is no message reads as nothing, with a
+        warning, and never fails the turn."""
+        filename = self._get_memory_filename(base_name)
+        try:
+            data = safe_files.read_json(self.short_term_memory_path / filename, limit=MEMORY_FILE_MAX_BYTES)
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, RecursionError) as e:
+            logger.warning("Could not read %s of %s, going on without it: %s", filename, self.user_id, content_log.error(e))
+            return []
+        entries = data if isinstance(data, list) else [None]
+        messages = [m for m in entries if isinstance(m, dict) and isinstance(m.get("role"), str) and isinstance(m.get("content"), (str, list))]
+        if len(messages) < len(entries):
+            logger.warning("%s of %s: %d entries are not messages, left out", filename, self.user_id, len(entries) - len(messages))
+        return messages
+
     def _save_short_term_memory(self, messages: list):
         """Save conversation history to file for short term memory"""
-        filename = self._get_memory_filename("short_term_memory.json")
-        file_path = self.short_term_memory_path / filename
-        with open(file_path, "w", encoding="utf-8") as f:
-            json.dump(messages, f, indent=2, ensure_ascii=False)
+        self._write_memory(self.short_term_memory_path / self._get_memory_filename("short_term_memory.json"), messages)
 
     def _load_short_term_memory(self):
         """Load conversation history from file for short term memory"""
-        filename = self._get_memory_filename("short_term_memory.json")
-        file_path = self.short_term_memory_path / filename
-        if file_path.exists():
-            with open(file_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        return []
+        return self._read_memory("short_term_memory.json")
 
     async def _classify_complexity(self, question: str, dialog_history: list = []) -> str:
         """
@@ -1558,13 +1693,14 @@ User message: {question}"""
                 messages=[{"role": "user", "content": [{"type": "text", "text": prompt}]}],
                 max_tokens=ANTHROPIC_MAX_TOKENS_FAST_SHORT
             )
+            self._count_fast_call(response)
             result = anthropic_text(response).strip().lower()
-            print(f"\nComplexity classification: {result}")
+            logger.info("Complexity of the message of %s: %s", self.user_id, result if result in ("simple", "complex") else content_log.show(result))
             if result in ("simple", "complex"):
                 return result
             return "complex"
         except Exception as e:
-            print(f"Error in complexity classification: {str(e)}")
+            logger.warning("Complexity classification failed, taking the full agent: %s", content_log.error(e))
             return "complex"
 
     async def _simple_response(self, context_memory: list, system_context: str, question: str, on_text_chunk=None) -> tuple:
@@ -1595,22 +1731,27 @@ User message: {question}"""
             if streaming_enabled and on_text_chunk:
                 response_text = ""
                 async with anthropic_client.messages.stream(**api_kwargs) as stream:
-                    async for event in stream:
-                        if event.type == "text":
-                            response_text += event.text
-                            await on_text_chunk(response_text, is_thinking=False)
-                    response = await stream.get_final_message()
+                    try:
+                        async for event in stream:
+                            if event.type == "text":
+                                response_text += event.text
+                                await on_text_chunk(response_text, is_thinking=False)
+                        response = await stream.get_final_message()
+                    except asyncio.CancelledError:
+                        self._count_fast_call(usage=stopped_usage(stream))
+                        raise
                 response_text = anthropic_text(response)
             else:
                 response = await anthropic_client.messages.create(**api_kwargs)
                 response_text = anthropic_text(response)
+            self._count_fast_call(response)
             thread_messages = [
                 {"role": "user", "content": [{"type": "text", "text": question}]},
                 {"role": "assistant", "content": [{"type": "text", "text": response_text}]}
             ]
             return response_text, thread_messages
         except Exception as e:
-            print(f"Error in simple response, falling back to full agent: {str(e)}")
+            logger.warning("Quick answer failed, falling back to the full agent: %s", content_log.error(e))
             return None, None
 
     @staticmethod
@@ -1669,29 +1810,42 @@ User message: {question}"""
 
     def _recent_summaries(self, limit: int) -> list[str]:
         """Newest conversation summaries (the file name embeds the timestamp, so sorting by name works)."""
-        if limit <= 0 or not self.conversations_path.exists():
+        if limit <= 0:
             return []
         lines: list[str] = []
-        for file in sorted(self.conversations_path.glob("conversation_*.json"), reverse=True)[:limit]:
-            try:
-                with open(file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except (OSError, json.JSONDecodeError):
+        for file in reversed(safe_files.files(self.conversations_path, "conversation_*.json")[-limit:]):
+            data = self._read_conversation(file.path)
+            if data is None:
                 continue
             summary = data.get("summary") or ""
             if not summary:
-                q, r = (data.get("question") or "")[:200], (data.get("response") or "")[:300]
+                q, r = str(data.get("question") or "")[:200], str(data.get("response") or "")[:300]
                 if not (q or r):
                     continue
                 summary = f"Q: {q} / A: {r}"
-            lines.append(f"{MEMORY_BULLET}[{data.get('timestamp', '')}] {data.get('topic') or 'general'}: {' '.join(summary.split())}")
+            lines.append(f"{MEMORY_BULLET}[{data.get('timestamp', '')}] {data.get('topic') or 'general'}: {' '.join(str(summary).split())}")
         return lines
+
+    @staticmethod
+    def _read_conversation(path: Path) -> dict | None:
+        """One conversation file, None when it cannot be read (the sandbox can write there)."""
+        try:
+            data = safe_files.read_json(path, limit=MEMORY_FILE_MAX_BYTES)
+        except (OSError, ValueError, RecursionError) as e:
+            logger.warning("Skipping an unreadable conversation file (%s): %s", content_log.show(path.name), content_log.error(e))
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _all_conversations(self) -> list[dict]:
+        """Every readable conversation file, oldest first (legacy mode)."""
+        found = (self._read_conversation(file.path) for file in safe_files.files(self.conversations_path, "*.json"))
+        return [data for data in found if data is not None]
 
     async def _semantic_hits(self, question: str, k: int) -> list[str]:
         try:
             hits = await asyncio.to_thread(self.conversation_embeddings.search_conversations, query=question, k=k)
         except Exception as e:  # noqa: BLE001
-            print(f"Semantic search failed, continuing without it: {e}")
+            logger.warning("Semantic search failed, continuing without it: %s", content_log.error(e))
             return []
         lines = []
         for conv in hits or []:
@@ -1716,7 +1870,7 @@ User message: {question}"""
         recent: list[str] = []
         hits: list[str] = []
         if s.get("summarization_history", {}).get("enabled", True) and s.get("short_term_memory", {}).get("enabled", True):
-            recent = self._recent_summaries(int(s.get("summarization_history", {}).get("size", 5)))
+            recent = await asyncio.to_thread(self._recent_summaries, int(s.get("summarization_history", {}).get("size", 5)))
         if s.get("semantic_search", {}).get("enabled", True):
             if update_status:
                 await update_status(step="initial", details="Searching memory", iteration=0, critique=0)
@@ -1747,7 +1901,7 @@ User message: {question}"""
         try:
             topic = await asyncio.to_thread(topic_store.get, self.user_id, self.thread_id)
         except Exception as e:  # noqa: BLE001 - the name is a nicety, never a reason to fail the turn
-            print(f"Could not read the topic name: {e}")
+            logger.warning("Could not read the topic name: %s", content_log.error(e))
             topic = None
         label = "Telegram thread (forum topic)"
         if topic is None:
@@ -1809,27 +1963,19 @@ User message: {question}"""
             messages=[{"role": "user", "content": [{"type": "text", "text": prompt}]}],
             max_tokens=1200,
         )
+        self._count_fast_call(response)
         return anthropic_text(response).strip()
 
     def _load_legacy_dialog_history(self) -> list:
-        path = self.short_term_memory_path / self._get_memory_filename("dialog_history.json")
-        if not path.exists():
-            return []
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, list) else []
-        except (OSError, json.JSONDecodeError):
-            return []
+        """The rolling question/answer pairs: plain texts of the user and the assistant, nothing else."""
+        return [m for m in self._read_memory("dialog_history.json") if m["role"] in ("user", "assistant") and isinstance(m["content"], str)]
 
     def _append_legacy_dialog_history(self, question: str, response: str) -> None:
         """Keep the classic dialog history current so switching Transcript off still has context."""
         history = self._load_legacy_dialog_history()
         history.extend([{"role": "user", "content": question}, {"role": "assistant", "content": response}])
         size = int(self.user_settings.get("dialog_history", {}).get("size", 10)) * 2
-        self.short_term_memory_path.mkdir(parents=True, exist_ok=True)
-        with open(self.short_term_memory_path / self._get_memory_filename("dialog_history.json"), "w", encoding="utf-8") as f:
-            json.dump(history[-size:], f, indent=2, ensure_ascii=False)
+        self._write_memory(self.short_term_memory_path / self._get_memory_filename("dialog_history.json"), history[-size:])
 
     @staticmethod
     def _mode_of(user_settings: dict | None) -> str:
@@ -1858,7 +2004,7 @@ User message: {question}"""
         try:
             return bool(unread())
         except Exception as e:  # noqa: BLE001 - the host is the bot's
-            print(f"WARNING: could not ask the background host for unread results: {e}")
+            logger.warning("Could not ask the background host for unread results: %s", content_log.error(e))
             return False
 
     async def _read_early_messages(self, update_status=None) -> list:
@@ -1889,11 +2035,11 @@ User message: {question}"""
             await update_status(step="initial", details="Loading transcript", iteration=0, critique=0)
         transcript = await asyncio.to_thread(transcript_store.load, self.user_id, self.thread_id)  # may hold base64 media
         if not transcript.messages and not transcript_store.exists(self.user_id, self.thread_id):
-            legacy = self._load_legacy_dialog_history()
+            legacy = await asyncio.to_thread(self._load_legacy_dialog_history)
             if legacy:
                 transcript = transcript_store.seed_from_dialog_history(self.user_id, self.thread_id, legacy)
-                print(f"Transcript seeded from dialog history: {len(transcript.messages)} messages")
-        print(f"Transcript loaded: {len(transcript.messages)} messages (~{estimate_tokens(transcript.messages)} tokens)")
+                logger.info("Transcript of %s seeded from its dialog history: %d messages", self.user_id, len(transcript.messages))
+        logger.info("Transcript of %s loaded: %d messages (~%d tokens)", self.user_id, len(transcript.messages), estimate_tokens(transcript.messages))
 
         static_prompt = self._static_system_prompt(system_context)
         # Stored thinking blocks are bound to the model, system prompt and tools they were made
@@ -1902,13 +2048,9 @@ User message: {question}"""
         if transcript.fingerprint != fingerprint:
             stripped = strip_thinking(transcript.messages)
             if stripped:
-                print(f"Transcript prefix changed (model, system prompt or tools): dropped {stripped} thinking block(s)")
+                logger.info("Transcript prefix of %s changed (model, system prompt or tools): dropped %d thinking block(s)", self.user_id, stripped)
             transcript.fingerprint = fingerprint
         full_context, turn_context = await self._request_context(question, update_status, transcript.messages)
-        if self.subagents is not None:
-            self.subagents.update_status = update_status
-            self.subagents.trace = trace
-
         history_view = text_only_view(transcript.messages)
         blocks = question_blocks if question_blocks is not None else prompt_content.normalize(question)
         early, notices = split_notices(await self._read_early_messages(update_status))
@@ -1949,7 +2091,7 @@ User message: {question}"""
             new_messages = strip_private_keys(all_messages[base_len:])
         new_messages = sanitize_turn(new_messages, response or "")
 
-        print(response)
+        logger.info("Answer to %s: %s", self.user_id, content_log.show(response))
         if update_status:
             await update_status(step="saving", details="Saving transcript", iteration=0, critique=0)
 
@@ -1963,7 +2105,7 @@ User message: {question}"""
                 # The turn's own blocks were made against that stripped prefix and stay.
                 self.agent.history_edited = False
                 dropped = strip_thinking(transcript.messages)
-                print(f"Transcript thinking blocks were refused by the API: dropped {dropped} stored block(s)")
+                logger.warning("The API refused stored thinking blocks of %s: dropped %d", self.user_id, dropped)
             transcript.messages.extend(clone(new_messages))
             transcript.model = self.agent.model
             stats = await prune(
@@ -1973,30 +2115,34 @@ User message: {question}"""
                 summarize=self._summarize_messages,
             )
             await asyncio.to_thread(transcript_store.save, transcript)
-            print(f"Transcript saved: {len(transcript.messages)} messages (~{estimate_tokens(transcript.messages)} tokens), prune={stats}")
+            logger.info("Transcript of %s saved: %d messages (~%d tokens), prune=%s",
+                        self.user_id, len(transcript.messages), estimate_tokens(transcript.messages), stats)
         except Exception as e:  # noqa: BLE001
-            print(f"WARNING: failed to save transcript: {e}")
+            logger.warning("Could not save the transcript of %s: %s", self.user_id, content_log.error(e))
         memory_question = self._memory_question(question)
         try:
             summary = await self._save_conversation(memory_question, response, new_messages)
-            print(f"\nConversation saved. Summary: {summary}")
+            logger.info("Conversation of %s saved, summary %s", self.user_id, content_log.show(summary))
         except Exception as e:  # noqa: BLE001
-            print(f"WARNING: failed to save long-term conversation memory: {e}")
+            logger.warning("Could not save the conversation of %s: %s", self.user_id, content_log.error(e))
         try:
-            self._append_legacy_dialog_history(memory_question, response)
+            await asyncio.to_thread(self._append_legacy_dialog_history, memory_question, response)
         except Exception as e:  # noqa: BLE001
-            print(f"WARNING: failed to update dialog history: {e}")
+            logger.warning("Could not update the dialog history of %s: %s", self.user_id, content_log.error(e))
         return response, new_messages
 
     async def generate_response(self, question, update_status=None, on_text_chunk=None, trace=None) -> str:
         """``question`` is a string or a list of content blocks (agents.content: text blocks and
         media refs). The text view drives the classifier, the memory and the legacy path; the
         blocks become the user turn in transcript mode."""
-        # image and video calls add their tokens and cost to the turn
-        if self.image_tools is not None:
-            self.image_tools.trace = trace
-        if self.video_tools is not None:
-            self.video_tools.trace = trace
+        # every paid call of the turn adds its tokens and cost to it: the providers' own and the
+        # fast model's around the loop (_count_fast_call)
+        self.trace = trace
+        for provider in (self.image_tools, self.video_tools, self.search_tools, self.subagents):
+            if provider is not None:
+                provider.trace = trace
+        if self.subagents is not None:
+            self.subagents.update_status = update_status
         if update_status:
             # automatic retries inside the loop (AgentAnthropic._stream_message) show up as a
             # status line, in transcript and legacy mode alike
@@ -2007,9 +2153,9 @@ User message: {question}"""
         received = f"Message received time in UTC+0: {datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")}\n\n"
         question_blocks = prompt_content.with_prefix(prompt_content.normalize(question), received)
         question = prompt_content.prompt_text(question_blocks)  # text view for everything below
-        print(f"\n=== Starting Chain of Thought for Question: {question} ===")
-        print(f"Thread ID: {self.thread_id or 'None (no topic)'}")
-        
+        logger.info("Turn of %s starts: thread %s, mode %s, question %s", self.user_id, self.thread_id or "none",
+                    self._mode_of(self.user_settings), content_log.show(question))
+
         system_context_generall_ai_v1 = f"""You are a persistent agent (state is automaticly saved and loaded from disk between different sessions) with long-term memory capabilities through file operations, web search, code execution, terminal commands, and more tools.
 
 Current time in UTC+0: {datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")}
@@ -2319,9 +2465,9 @@ You have been asked to answer a query given sources. Consider the following when
                     k=int(self.user_settings.get("semantic_search").get("max_results", 5))
                 )
             except Exception as e:
-                print(f"Semantic search failed, continuing without it: {e}")
+                logger.warning("Semantic search failed, continuing without it: %s", content_log.error(e))
                 relevant_conversations = []
-            print(f"\nRelevant past conversations found: {relevant_conversations}")
+            logger.info("Relevant past conversations: %d, %s", len(relevant_conversations or []), content_log.show(relevant_conversations))
             if relevant_conversations:
                 system_context += "\n\nRelevant past conversations:\n"
                 for conv in relevant_conversations:
@@ -2348,13 +2494,7 @@ You have been asked to answer a query given sources. Consider the following when
             # Load summarization of previous conversations (from conversations folder), skip last 20 conversations
             conversations_summarization = []
                 
-            for file in self.conversations_path.glob("*.json"):
-                try:
-                    with open(file, "r", encoding="utf-8") as f:
-                        conversation_data = json.load(f)
-                except (OSError, json.JSONDecodeError) as e:
-                    print(f"Skipping unreadable conversation file {file}: {e}")
-                    continue
+            for conversation_data in await asyncio.to_thread(self._all_conversations):
 
                 thread_label = conversation_data.get('thread_id') or 'general'
                 topic = conversation_data.get('topic') or 'general'
@@ -2392,15 +2532,8 @@ You have been asked to answer a query given sources. Consider the following when
             if update_status:
                 await update_status(step="initial", details="Loading dialog history", iteration=0, critique=0)
 
-            dialog_history = []
-
-            dialog_history_filename = self._get_memory_filename("dialog_history.json")
-            dialog_history_path = self.short_term_memory_path / dialog_history_filename
-            print(f"Loading dialog history from: {dialog_history_path} (exists: {os.path.exists(dialog_history_path)})")
-            if os.path.exists(dialog_history_path):
-                with open(dialog_history_path, "r", encoding="utf-8") as f:
-                    dialog_history = json.load(f)
-            print(f"Dialog history loaded: {len(dialog_history)} messages")
+            dialog_history = await asyncio.to_thread(self._load_legacy_dialog_history)
+            logger.info("Dialog history of %s loaded: %d messages", self.user_id, len(dialog_history))
 
             for message in dialog_history:
                 context_memory.append(message)
@@ -2412,10 +2545,8 @@ You have been asked to answer a query given sources. Consider the following when
             if update_status:
                 await update_status(step="initial", details="Loading reasoning context", iteration=0, critique=0)
 
-            reasoning_filename = self._get_memory_filename("short_term_memory.json")
-            print(f"Loading reasoning context from: {self.short_term_memory_path / reasoning_filename}")
-            short_term_memory = self._load_short_term_memory()
-            print(f"Reasoning context loaded: {len(short_term_memory)} messages")
+            short_term_memory = await asyncio.to_thread(self._load_short_term_memory)
+            logger.info("Reasoning context of %s loaded: %d messages", self.user_id, len(short_term_memory))
 
             # load array of previous messages in context_memory (user and assistant only: a stored
             # system notice would no longer follow a user message once the tool results are left out)
@@ -2439,10 +2570,6 @@ You have been asked to answer a query given sources. Consider the following when
             turn_text += "\n\n" + BOT_NOTICE_TEMPLATE.format("\n".join(notices))
         user_question = [{"role": "user", "content": turn_text}]
         context_memory.extend(user_question)
-
-        # formated json print of context_memory
-        # print("\n========== Context Memory: ==========")
-        # print(json.dumps(context_memory, indent=2, ensure_ascii=False))
 
         if update_status:
             assistent_name = "Generall.AI v1"
@@ -2490,10 +2617,7 @@ You have been asked to answer a query given sources. Consider the following when
                 if msg.get("role") == "user" and self._get_msg_text(msg) == turn_text:
                     msg["content"] = [{"type": "text", "text": question}]
 
-        # print("\n========== Thread Messages: ==========")
-        #print(json.dumps(thread_messages, indent=2, ensure_ascii=False))
-        # print("\n========== Response: ==========")
-        print(response)
+        logger.info("Answer to %s: %s", self.user_id, content_log.show(response))
 
         if update_status:
             await update_status(step="saving", details="Saving conversation history", iteration=0, critique=0)
@@ -2522,26 +2646,19 @@ You have been asked to answer a query given sources. Consider the following when
         memory_question = self._memory_question(question)  # with what the user sent while the turn ran
         try:
             summary = await self._save_conversation(memory_question, response, thread_messages)
-            print(f"\nConversation saved. Summary: {summary}")
+            logger.info("Conversation of %s saved, summary %s", self.user_id, content_log.show(summary))
         except Exception as e:
-            print(f"WARNING: failed to save long-term conversation memory: {e}")
+            logger.warning("Could not save the conversation of %s: %s", self.user_id, content_log.error(e))
 
         try:
-            reasoning_save_filename = self._get_memory_filename("short_term_memory.json")
-            print(f"Saving reasoning context to: {self.short_term_memory_path / reasoning_save_filename}")
-            self._save_short_term_memory(thread_messages)
+            await asyncio.to_thread(self._save_short_term_memory, thread_messages)
 
-            dialog = [{"role": "user", "content": memory_question}, {"role": "assistant", "content": response}]
-            dialog_history.extend(dialog)
-
-            # Save question and response in json array
-            dialog_history_filename = self._get_memory_filename("dialog_history.json")
-            print(f"Saving dialog history to: {self.short_term_memory_path / dialog_history_filename}")
-            with open(self.short_term_memory_path / dialog_history_filename, "w", encoding="utf-8") as f:
-                size_of_dialog_history = settings_dialog_history_size * 2
-                dialog_history = dialog_history[-size_of_dialog_history:]
-                json.dump(dialog_history, f, indent=2, ensure_ascii=False)
+            dialog_history.extend([{"role": "user", "content": memory_question}, {"role": "assistant", "content": response}])
+            await asyncio.to_thread(
+                self._write_memory, self.short_term_memory_path / self._get_memory_filename("dialog_history.json"),
+                dialog_history[-settings_dialog_history_size * 2:],
+            )
         except Exception as e:
-            print(f"WARNING: failed to save short-term memory: {e}")
+            logger.warning("Could not save the short-term memory of %s: %s", self.user_id, content_log.error(e))
 
         return response, thread_messages

@@ -11,6 +11,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 
+import safe_files
 
 register_heif_opener()
 
@@ -19,7 +20,7 @@ JPEG_FORMATS = {"JPEG", "JPG"}
 
 
 def is_jpeg_image(image_path: str | Path) -> bool:
-    with Image.open(image_path) as img:
+    with safe_files.open_read(image_path) as f, Image.open(f) as img:
         return (img.format or "").upper() in JPEG_FORMATS
 
 
@@ -41,7 +42,7 @@ def save_image_as_jpeg(
     max_resolution: int = 0,
     quality: int = 90,
 ) -> None:
-    with Image.open(source_path) as img:
+    with safe_files.open_read(source_path) as src, Image.open(src) as img:
         img = ImageOps.exif_transpose(img)
 
         if max_resolution > 0 and max(img.size) > max_resolution:
@@ -52,4 +53,5 @@ def save_image_as_jpeg(
 
         img = flatten_to_rgb(img)
 
-        img.save(target_path, format="JPEG", quality=quality, optimize=True)
+        with safe_files.open_write(target_path) as dst:
+            img.save(dst, format="JPEG", quality=quality, optimize=True)

@@ -13,6 +13,7 @@ import uuid
 from datetime import datetime
 from typing import Iterable
 
+import content_log
 from bot.config import config
 
 logger = logging.getLogger(__name__)
@@ -51,7 +52,7 @@ class AuthStore:
                 self.save()
                 logger.info("Created new %s", self.path)
         except Exception as e:  # noqa: BLE001
-            logger.error("Error loading authorized users: %s", e)
+            logger.error("Error loading authorized users: %s", content_log.error(e))
 
     def save(self) -> None:
         try:
@@ -67,7 +68,7 @@ class AuthStore:
                     indent=2,
                 )
         except Exception as e:  # noqa: BLE001
-            logger.error("Error saving authorized users: %s", e)
+            logger.error("Error saving authorized users: %s", content_log.error(e))
 
     # ---- queries ---------------------------------------------------------
     def is_admin(self, user_id: str) -> bool:

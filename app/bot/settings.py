@@ -7,9 +7,15 @@ exists, and unknown keys in an old file are preserved instead of crashing.
 from __future__ import annotations
 
 import copy
-import json
+import logging
 import os
 from typing import Any
+
+import safe_files
+
+logger = logging.getLogger(__name__)
+
+MAX_FILE_BYTES = 1024 * 1024
 
 DEFAULT_SETTINGS: dict[str, dict[str, Any]] = {
     "summarization_history": {"enabled": True, "size": 5},
@@ -88,14 +94,15 @@ class UserSettings:
         return os.path.join(self.base_dir, self.user_id, "settings.json")
 
     def load(self) -> None:
-        if not os.path.exists(self.path):
-            return
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-        except Exception:  # noqa: BLE001 - a corrupt file must not lock the user out
+            loaded = safe_files.read_json(self.path, MAX_FILE_BYTES, root=self.base_dir)
+        except FileNotFoundError:
+            return
+        except Exception as e:  # noqa: BLE001 - a corrupt file (or a link in its place) must not lock the user out
+            logger.warning("Settings of %s cannot be read, using the defaults: %s", self.user_id, e)
             return
         if not isinstance(loaded, dict):
+            logger.warning("Settings of %s are not a JSON object, using the defaults", self.user_id)
             return
         for key, value in loaded.items():
             current = self.settings.get(key)
@@ -105,9 +112,8 @@ class UserSettings:
                 self.settings[key] = value
 
     def save(self) -> None:
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump(self.settings, f, indent=2)
+        safe_files.ensure_dir(os.path.dirname(self.path), root=self.base_dir)
+        safe_files.write_json(self.path, self.settings, root=self.base_dir)
 
     def get(self, category: str, key: str | None = None) -> Any:
         if key is None:

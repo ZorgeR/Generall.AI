@@ -58,6 +58,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import content_log
 from bot.queue import next_seq
 
 logger = logging.getLogger(__name__)
@@ -212,7 +213,7 @@ async def react(bot: Any, chat_id: int | None, message_id: int | None, emoji: st
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001
-        logger.debug("Could not react %s on %s/%s: %s", emoji, chat_id, message_id, e)
+        logger.debug("Could not react %s on %s/%s: %s", emoji, chat_id, message_id, content_log.error(e))
         return False
 
 
@@ -410,7 +411,7 @@ class TurnInbox:
                 if callable(blocks):
                     blocks = blocks()  # rendered now: the agent may have read the result meanwhile
             except Exception as e:  # noqa: BLE001
-                logger.error("A task notification for %s could not be read: %s", self.user_id, e)
+                logger.error("A task notification for %s could not be read: %s", self.user_id, content_log.error(e))
                 return []
             return [dict(b) for b in blocks or [] if isinstance(b, dict)]
         try:
@@ -422,7 +423,7 @@ class TurnInbox:
         try:
             api, text, record = await asyncio.to_thread(_user_blocks, prepared, item.sent_at, self.base)
         except Exception as e:  # noqa: BLE001
-            logger.error("Could not read an injected message of %s: %s", self.user_id, e)
+            logger.error("Could not read an injected message of %s: %s", self.user_id, content_log.error(e))
             fallback = Prepared(prompt=None, kind=prepared.kind, reason=failure_reason(e))
             api, text, record = _user_blocks(fallback, item.sent_at, None)
         if not self._take(item):
@@ -500,7 +501,7 @@ def requeue(leftovers: list[InboxItem]) -> None:
         try:
             group[0].requeue_group(group)
         except Exception as e:  # noqa: BLE001 - e.g. the queue is closed (shutdown)
-            logger.warning("Could not requeue %d leftover message(s): %s", len(group), e)
+            logger.warning("Could not requeue %d leftover message(s): %s", len(group), content_log.error(e))
             for item in group:
                 _drop_one(item)
     grouped = {id(i) for i in group}
@@ -510,7 +511,7 @@ def requeue(leftovers: list[InboxItem]) -> None:
         try:
             item.requeue()
         except Exception as e:  # noqa: BLE001 - e.g. the queue is closed (shutdown)
-            logger.warning("Could not requeue a leftover %s (%s): %s", item.kind, item.label, e)
+            logger.warning("Could not requeue a leftover %s (%s): %s", item.kind, item.label, content_log.error(e))
             _drop_one(item)
 
 
@@ -521,7 +522,7 @@ def _drop_one(item: InboxItem) -> None:
         try:
             item.drop()
         except Exception as e:  # noqa: BLE001
-            logger.debug("Dropping an inbox item failed: %s", e)
+            logger.debug("Dropping an inbox item failed: %s", content_log.error(e))
 
 
 def drop(leftovers: list[InboxItem]) -> int:

@@ -7,6 +7,7 @@ to the description path otherwise; ``on_document`` routes PNG/WebP/GIF/BMP to th
 """
 import io
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -86,8 +87,11 @@ class FakeBot:
         return self._msg()
 
     async def download(self, file, destination=None, **kw):
-        with open(destination, "wb") as f:
-            f.write(self.payloads[file])
+        """Into an open file (a workspace file, ``safe_files.open_write``) or to a temp path, as aiogram."""
+        if hasattr(destination, "write"):
+            destination.write(self.payloads[file])
+        else:
+            Path(destination).write_bytes(self.payloads[file])
 
     def texts(self) -> list[str]:
         return [kw.get("text", "") for _, kw in self.calls]
@@ -255,6 +259,19 @@ async def test_text_document_content_is_in_the_prompt_and_capped(run_turn, no_de
     assert "<file_content>\n" + body[:100] + "\n…(truncated: use read_file for the rest)\n</file_content>" in prompt
     no_describe["describe_document"].assert_not_awaited()
     assert describe_calls(env) == []
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
+async def test_a_text_file_too_large_to_read_is_still_handed_over(run_turn, no_describe, monkeypatch, encoding):
+    """The agent gets its beginning and the path, and works on the rest in the sandbox."""
+    monkeypatch.setattr(messages, "TEXT_PROMPT_CAP", 101)
+    monkeypatch.setattr(messages.safe_files, "MAX_READ", 2 * 1024 * 1024)
+    body = "é,ü\n" * 700_000
+    bot = FakeBot({"d": body.encode(encoding)})
+    await messages._run_document(bot, msg(document=document("d", "Export.csv")), USER, None, ctx())
+    prompt = prompt_of(run_turn)
+    assert prompt.startswith(f"User sent a CSV file: export.csv ({4 if encoding == 'utf-8' else 3} MB), saved at data/42/documents/export.csv.")
+    assert "<file_content>\n" + body[:101] + "\n…(truncated: the file is too large for read_file; use execute_python" in prompt
 
 
 async def test_docx_text_is_extracted_and_a_long_one_falls_back(run_turn, no_describe, env, monkeypatch):

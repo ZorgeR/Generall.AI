@@ -1,16 +1,26 @@
+import asyncio
+import contextlib
+import logging
 import os
-from pathlib import Path
-from typing import List, Dict, Any
-import requests
-from bs4 import BeautifulSoup
-import boto3
-from botocore.client import Config
-from dotenv import load_dotenv
+import shutil
+import time
 import zipfile
 from datetime import datetime
-import asyncio
+from pathlib import Path, PurePosixPath
+from typing import List, Dict, Any
+from urllib.parse import unquote, urlsplit
+
+import boto3
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+
+import safe_fetch
+import safe_files
+from agents.document_tools import release_path, unique_path
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 # trafilatura is imported on first use (it is heavy and optional): _TRAFILATURA caches the
 # module, or None when it is not installed. Tests set it to None to exercise the fallback.
@@ -19,6 +29,8 @@ _TRAFILATURA = _UNSET
 # Below this many characters trafilatura's "main content" is distrusted (a cookie wall, a
 # teaser, an empty article shell) and the whole page text is returned instead.
 MIN_EXTRACTED_CHARS = 200
+MAX_READ_BYTES = 10 * 1024 * 1024  # read_file: the agent sees far less of it anyway (max_tool_result_chars)
+SANDBOX_WRITABLE = 0o666  # a file the agent writes and then edits from the sandbox, where it is not the owner
 
 
 def _trafilatura():
@@ -54,6 +66,18 @@ def extract_readable_text(html: str) -> str:
             return extracted.strip()
     return soup_text(html)
 
+
+def _zip_entry(src, name: str) -> zipfile.ZipInfo:
+    """What ``ZipFile.write(path, name)`` records about a file, taken from the open one."""
+    st = os.fstat(src.fileno())
+    modified = max(time.localtime(st.st_mtime)[:6], (1980, 1, 1, 0, 0, 0))  # ZIP knows no earlier time
+    entry = zipfile.ZipInfo(os.path.normpath(name).lstrip("/"), modified)
+    entry.compress_type = zipfile.ZIP_DEFLATED
+    entry.external_attr = (st.st_mode & 0xFFFF) << 16
+    entry.file_size = st.st_size  # over 2 GB the entry must be started as ZIP64
+    return entry
+
+
 class FileOperations:
     def __init__(self, user_id: str, sender=None):
         """
@@ -65,10 +89,10 @@ class FileOperations:
         self.sender = sender
         self.base_path = Path("./data") / str(user_id)
         # Create base directory if it doesn't exist
-        self.base_path.mkdir(parents=True, exist_ok=True)
+        safe_files.ensure_dir(self.base_path)
         # Create downloads directory
         self.downloads_path = self.base_path / "downloads"
-        self.downloads_path.mkdir(parents=True, exist_ok=True)
+        safe_files.ensure_dir(self.downloads_path)
         # Initialize S3 client
         self.s3_client = self._init_s3_client()
 
@@ -93,7 +117,18 @@ class FileOperations:
         base = Path(str(name or "").replace("\\", "/")).name
         if base in ("", ".", ".."):
             raise ValueError(f"Invalid file name '{name}'")
-        return self._path(f"downloads/{base}")
+        target = self._path(f"downloads/{base}")
+        self._make_folder(target.parent)
+        return target
+
+    @staticmethod
+    def _make_folder(folder: Path) -> None:
+        """``folder`` (a resolved path) as a real folder. ``ensure_dir`` puts a folder in place of a
+        file; a file of the user's is not ours to replace, so that is an error here."""
+        for part in (folder, *folder.parents):
+            if part.is_file():
+                raise ValueError(f"'{part.name}' is a file, not a folder")
+        safe_files.ensure_dir(folder)
 
     def _init_s3_client(self):
         """Initialize S3 client with environment variables"""
@@ -104,10 +139,9 @@ class FileOperations:
                 aws_access_key_id=os.getenv('S3_ACCESS_KEY'),
                 aws_secret_access_key=os.getenv('S3_SECRET_KEY')
             )
-            print(f"S3 client initialized with endpoint: {os.getenv('S3_HOST')}")
             return s3_client
         except Exception as e:
-            print(f"Warning: Failed to initialize S3 client: {str(e)}")
+            logger.warning("Failed to initialize the S3 client: %s", e)
             return None
 
     @property
@@ -354,17 +388,11 @@ class FileOperations:
         MAX_FILES = 200
         try:
             target = self._path(path, must_exist=True) if path != "." else self.base_path.resolve()
-            if not target.exists():
-                return f"Directory not found: {path}"
-            
+
             all_items = []
-            for item in sorted(target.iterdir(), key=lambda x: (x.is_file(), x.name)):
-                rel = str(item.relative_to(self.base_path.resolve()))
-                if item.is_file():
-                    all_items.append(f"{rel} ({item.stat().st_size} bytes)")
-                elif item.is_dir():
-                    sub_count = sum(1 for _ in item.iterdir()) if item.exists() else 0
-                    all_items.append(f"{rel}/ ({sub_count} items)")
+            for name, kind, size in safe_files.list_folder(target):
+                rel = str((target / name).relative_to(self.base_path.resolve()))
+                all_items.append({"file": f"{rel} ({size} bytes)", "folder": f"{rel}/ ({size} items)"}.get(kind, f"{rel} (link)"))
             
             total = len(all_items)
             start = (page - 1) * MAX_FILES
@@ -389,13 +417,18 @@ class FileOperations:
         try:
             file_path = self._path(filename)
             # Ensure the parent directories exist
-            file_path.parent.mkdir(parents=True, exist_ok=True)
+            self._make_folder(file_path.parent)
             
             # Replace literal \n with actual newlines and write
             content = content.replace('\\n', '\n')
             
-            with open(file_path, 'w', encoding='utf-8', newline='\n') as f:
-                f.write(content)
+            old = safe_files.stat(file_path) if safe_files.is_file(file_path) else None
+            mode = SANDBOX_WRITABLE | (old.st_mode & 0o111 if old else 0)  # a script that was made executable stays so
+            with safe_files.open_write(file_path, mode) as f:
+                f.write(content.encode("utf-8"))
+                if old and hasattr(os, "fchown"):  # and stays the sandbox user's, who can then still chmod it
+                    with contextlib.suppress(PermissionError):  # a bot that is not root
+                        os.fchown(f.fileno(), old.st_uid, old.st_gid)
             return f"File {filename} created successfully. Path: {file_path}. Content: {content}"
         except Exception as e:
             return f"Error creating file: {str(e)}"
@@ -404,16 +437,18 @@ class FileOperations:
         """Read content from a text file"""
         try:
             file_path = self._path(filename, must_exist=True, fallback_dirs=("downloads", "documents"))
-            with open(file_path, 'r', encoding='utf-8') as f:
-                return f.read()
+            size = safe_files.stat(file_path).st_size
+            if size > MAX_READ_BYTES:
+                return (f"Error reading file: it is {size / 1024 / 1024:.1f} MB and read_file takes up to "
+                        f"{MAX_READ_BYTES // 1024 // 1024} MB; read the part you need with run_command (head, tail, grep)")
+            return safe_files.read_text(file_path, limit=MAX_READ_BYTES)
         except Exception as e:
             return f"Error reading file: {str(e)}"
 
     def create_directory(self, dirname: str) -> str:
         """Create a new directory in the user's data space"""
         try:
-            dir_path = self.base_path / dirname
-            dir_path.mkdir(parents=True, exist_ok=True)
+            self._make_folder(self._path(dirname))
             return f"Directory {dirname} created successfully"
         except Exception as e:
             return f"Error creating directory: {str(e)}"
@@ -421,39 +456,37 @@ class FileOperations:
     def delete_file(self, filename: str) -> str:
         """Delete a file from the user's data space"""
         try:
-            file_path = self.base_path / filename
-            if not file_path.exists():
-                return f"File {filename} does not exist"
-            
-            if not file_path.is_file():
-                return f"{filename} is not a file"
-            
-            file_path.unlink()
+            safe_files.unlink(self.base_path / filename, missing_ok=False, root=self.base_path)
             return f"File {filename} deleted successfully"
+        except FileNotFoundError:
+            return f"File {filename} does not exist"
+        except IsADirectoryError:
+            return f"{filename} is not a file"
         except Exception as e:
             return f"Error deleting file: {str(e)}"
 
     def download_file(self, url: str, filename: str = None) -> str:
         """Download a file from a URL and save it to the downloads directory"""
         try:
-            # Get the filename from the URL if not provided
+            # Get the filename from the URL if not provided (its path: a query may hold a key)
+            parts = urlsplit(url)
+            shared_name = not filename and bool(parts.query)  # .../download?id=1 and ?id=2 are different files
             if not filename:
-                filename = url.split('/')[-1]
-                if not filename:
-                    return "Could not determine filename from URL"
+                filename = PurePosixPath(unquote(parts.path)).name
 
             if not Path(filename).name:
                 return "Could not determine filename from URL"
             file_path = self._download_target(filename)  # no directories: everything lands in downloads/
+            if shared_name:
+                file_path = unique_path(file_path.parent, file_path.stem, file_path.suffix)
 
             # Download the file
-            response = requests.get(url, stream=True, timeout=(10, 120))
-            response.raise_for_status()  # Raise an error for bad status codes
-
-            # Save the file
-            with open(file_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    f.write(chunk)
+            try:
+                with safe_files.open_write(file_path) as out:
+                    safe_fetch.fetch(url, out, max_bytes=safe_fetch.MAX_FILE_BYTES)
+            finally:
+                if shared_name:
+                    release_path(file_path)
 
             rel_path = str(file_path.relative_to(self.base_path.resolve()))
 
@@ -468,24 +501,19 @@ class FileOperations:
             headers = {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
             }
-            response = requests.get(url, headers=headers, timeout=(10, 60))
-            response.raise_for_status()
-
             # Readable main content (trafilatura) with the plain page text as fallback
-            text = extract_readable_text(response.text)
+            text = extract_readable_text(safe_fetch.fetch_text(url, headers=headers))
 
             if save_to_file:
                 if not filename:
                     # Create filename from URL
-                    from urllib.parse import urlparse
-                    parsed_url = urlparse(url)
+                    parsed_url = urlsplit(url)
                     filename = f"{parsed_url.netloc.replace('.', '_')}_{parsed_url.path.replace('/', '_')}.txt"
                     if len(filename) > 100:  # Truncate if too long
                         filename = filename[:100] + ".txt"
                 
                 file_path = self._download_target(filename)
-                with open(file_path, 'w', encoding='utf-8', newline='\n') as f:
-                    f.write(text)
+                safe_files.write_text(file_path, text)
 
                 rel_path = str(file_path.relative_to(self.base_path.resolve()))
 
@@ -508,7 +536,7 @@ class FileOperations:
             # Get the full local file path
             local_file_path = self._path(file_path, must_exist=True, fallback_dirs=("downloads",))
             
-            if not local_file_path.is_file():
+            if not safe_files.is_file(local_file_path):
                 return f"{file_path} is not a file"
 
             # Get bucket name from env
@@ -524,11 +552,8 @@ class FileOperations:
             s3_key = f"{s3_path.rstrip('/')}/{local_file_path.name}"
 
             # Upload file
-            self.s3_client.upload_file(
-                str(local_file_path),
-                bucket_name,
-                s3_key
-            )
+            with safe_files.open_read(local_file_path) as f:
+                self.s3_client.upload_fileobj(f, bucket_name, s3_key)
 
             # Generate a pre-signed URL for temporary access
             url = self.s3_client.generate_presigned_url(
@@ -561,18 +586,19 @@ class FileOperations:
             files_to_zip = []
             for file_path in files:
                 full_path = self._path(file_path, must_exist=True, fallback_dirs=("downloads",))
-                if not full_path.is_file():
+                if not safe_files.is_file(full_path):
                     return f"{file_path} is not a file"
                 files_to_zip.append((full_path, file_path))  # Store both full path and relative path
 
             # Create ZIP archive
-            with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            with safe_files.open_write(archive_path) as out, zipfile.ZipFile(out, 'w') as zipf:
                 for full_path, rel_path in files_to_zip:
                     # Add file to archive using relative path as name in archive
-                    zipf.write(full_path, rel_path)
+                    with safe_files.open_read(full_path) as src, zipf.open(_zip_entry(src, rel_path), 'w') as dst:
+                        shutil.copyfileobj(src, dst, safe_files.CHUNK)
 
             # Get archive size
-            archive_size = archive_path.stat().st_size
+            archive_size = safe_files.stat(archive_path).st_size
             size_mb = archive_size / (1024 * 1024)  # Convert to MB
 
             # List files included in archive
@@ -598,10 +624,8 @@ Files included:
             except ValueError:
                 return f"File {file_path} not found"
 
-            print(f"Sending file to user {self.user_id}: {full_path}")
-
-            if not Path(full_path).exists():
-                return f"Error: File {file_path} does not exist"
+            if not safe_files.is_file(full_path):
+                return f"Error: {file_path} is not a file"
 
             if self.sender is None:
                 return "Error: no chat sender available in this context"

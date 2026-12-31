@@ -10,6 +10,8 @@ from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional, Any, Tuple
 from contextlib import contextmanager
 
+import safe_files
+
 STATS_DB = "data/stats.db"
 DEFAULT_ACTION_LIMIT = 50
 
@@ -85,6 +87,7 @@ class StatsTracker:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_user_ts ON usage_events(user_id, timestamp)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(timestamp)")
             self._init_grants(conn)
+            self._init_budgets(conn)
             conn.commit()
 
     @staticmethod
@@ -139,6 +142,16 @@ class StatsTracker:
             )
         """)
     
+    @staticmethod
+    def _init_budgets(conn: sqlite3.Connection) -> None:
+        """Spending limits in USD (bot/spend.py) that differ from the configured defaults."""
+        # A user's own 30-day budget; 0 = unlimited, no row = USER_BUDGET_USD
+        conn.execute("CREATE TABLE IF NOT EXISTS user_budgets (user_id TEXT PRIMARY KEY, budget_usd REAL NOT NULL)")
+        # Everyone's budget for one UTC day (YYYY-MM-DD), raised by the admin; no row = DAILY_BUDGET_USD
+        conn.execute("CREATE TABLE IF NOT EXISTS day_budgets (day TEXT PRIMARY KEY, budget_usd REAL NOT NULL)")
+        # Things to be said or done once ("paused:<uid>", "daily80:<day>"), see claim_notice
+        conn.execute("CREATE TABLE IF NOT EXISTS notices (key TEXT PRIMARY KEY, at TEXT NOT NULL)")
+
     @contextmanager
     def _get_connection(self):
         """Get a database connection with WAL mode for better concurrency"""
@@ -726,6 +739,110 @@ class StatsTracker:
             ).fetchall()
         return {r["user_id"]: r["action_limit"] for r in rows}
 
+    def actions_free_at(self, user_id: str, cap: int, days: int = 30) -> Optional[str]:
+        """When a user at their limit of ``cap`` actions gets the next one back (ISO): the ``cap``-th
+        newest action that counts leaves the window then. None when they are not at the limit."""
+        uid = str(user_id)
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT timestamp FROM stats_events WHERE user_id = ? AND timestamp >= ? AND bonus_id IS NULL "
+                "ORDER BY timestamp DESC LIMIT 1 OFFSET ?", (uid, self._quota_start(conn, uid, days), max(0, cap - 1)),
+            ).fetchone()
+        return (datetime.fromisoformat(row["timestamp"]) + timedelta(days=days)).isoformat() if row else None
+
+    # ---- spending limits in USD (bot/spend.py) ----
+    def get_spend(self, user_id: str, days: int = 30) -> float:
+        """What the user's turns cost in the last ``days`` days (estimates, recorded usage only)."""
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT SUM(cost_usd) AS usd FROM usage_events WHERE user_id = ? AND timestamp >= ?",
+                               (str(user_id), self._get_cutoff_timestamp(days))).fetchone()
+        return float(row["usd"] or 0.0)
+
+    def get_spend_today(self) -> float:
+        """What everyone together cost since UTC midnight."""
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT SUM(cost_usd) AS usd FROM usage_events WHERE timestamp >= ?",
+                               (self._day_start(0).isoformat(),)).fetchone()
+        return float(row["usd"] or 0.0)
+
+    def spend_frees_at(self, user_id: str, budget_usd: float, days: int = 30) -> Optional[str]:
+        """When a user who spent ``budget_usd`` or more is below it again (ISO), None when they are below."""
+        total = 0.0
+        with self._get_connection() as conn:
+            for row in conn.execute(
+                "SELECT timestamp, cost_usd FROM usage_events WHERE user_id = ? AND timestamp >= ? AND cost_usd > 0 "
+                "ORDER BY timestamp DESC", (str(user_id), self._get_cutoff_timestamp(days)),
+            ):
+                total += row["cost_usd"]
+                if total >= budget_usd:
+                    return (datetime.fromisoformat(row["timestamp"]) + timedelta(days=days)).isoformat()
+        return None
+
+    def get_user_budget(self, user_id: str) -> Optional[float]:
+        """The user's own 30-day budget: None = the default applies, 0 = unlimited."""
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT budget_usd FROM user_budgets WHERE user_id = ?", (str(user_id),)).fetchone()
+        return float(row["budget_usd"]) if row else None
+
+    def set_user_budget(self, user_id: str, budget_usd: Optional[float]) -> bool:
+        """Set the user's own budget (0 = unlimited), or go back to the default with None. True when that
+        changed something (of two taps at the same moment, the first)."""
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT budget_usd FROM user_budgets WHERE user_id = ?", (str(user_id),)).fetchone()
+            if (row["budget_usd"] if row else None) == budget_usd:
+                return False
+            if budget_usd is None:
+                conn.execute("DELETE FROM user_budgets WHERE user_id = ?", (str(user_id),))
+            else:
+                conn.execute("INSERT INTO user_budgets (user_id, budget_usd) VALUES (?, ?) "
+                             "ON CONFLICT(user_id) DO UPDATE SET budget_usd = excluded.budget_usd",
+                             (str(user_id), float(budget_usd)))
+            conn.commit()
+        return True
+
+    def get_day_budget(self, day: str) -> Optional[float]:
+        """The budget the admin set for one UTC day (``YYYY-MM-DD``); None = the default, 0 = unlimited."""
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT budget_usd FROM day_budgets WHERE day = ?", (day,)).fetchone()
+        return float(row["budget_usd"]) if row else None
+
+    def set_day_budget(self, day: str, budget_usd: float) -> None:
+        with self._get_connection() as conn:
+            conn.execute("INSERT INTO day_budgets (day, budget_usd) VALUES (?, ?) "
+                         "ON CONFLICT(day) DO UPDATE SET budget_usd = excluded.budget_usd", (day, float(budget_usd)))
+            conn.commit()
+
+    def claim_notice(self, key: str, ttl_hours: Optional[float] = None, *, until: Optional[datetime] = None) -> bool:
+        """True for the first caller with this ``key``, also across restarts: whoever gets True says or
+        does the thing, everyone else skips it. Again ``ttl_hours`` after that, or (``until``) once the
+        moment its first caller gave has passed; with neither, never."""
+        now = datetime.now(timezone.utc)
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT at FROM notices WHERE key = ?", (key,)).fetchone()
+            if row:
+                at = datetime.fromisoformat(row["at"])  # with ``until`` the moment it ends, else the moment of the claim
+                over = now >= at if until is not None else ttl_hours is not None and now - at >= timedelta(hours=ttl_hours)
+                if not over:
+                    return False  # closing the connection rolls back
+            conn.execute("INSERT INTO notices (key, at) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET at = excluded.at",
+                         (key, (until or now).isoformat()))
+            conn.commit()
+        return True
+
+    def shorten_notice(self, key: str, until: datetime) -> None:
+        """Let a claimed notice end at ``until`` when it was to last longer."""
+        with self._get_connection() as conn:
+            conn.execute("UPDATE notices SET at = ? WHERE key = ? AND at > ?", (until.isoformat(), key, until.isoformat()))
+            conn.commit()
+
+    def clear_notice(self, key: str) -> None:
+        """Forget a claimed notice, so the next ``claim_notice`` succeeds again."""
+        with self._get_connection() as conn:
+            conn.execute("DELETE FROM notices WHERE key = ?", (key,))
+            conn.commit()
+
     # ---- limit resets given by the admin, and their notifications (bot/broadcast.py) ----
     def create_reset_campaign(self, user_ids: List[str], *, audience: str, resets: int, expires_at: Optional[str],
                               text: str, entities: List[Dict[str, Any]], report_chat_id: int,
@@ -849,15 +966,7 @@ class StatsTracker:
         Symlinks count with their own size and are never followed, so a link out of the workspace
         cannot inflate it. A missing directory is an empty workspace. Blocking: run it in a worker thread.
         """
-        root = os.path.join(base_dir, str(user_id))
-        files = size = 0
-        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
-            for name in filenames:
-                files += 1
-                try:
-                    size += os.lstat(os.path.join(dirpath, name)).st_size
-                except OSError:
-                    pass  # vanished between listing and stat: counted, size unknown
+        files, size = safe_files.usage(os.path.join(base_dir, str(user_id)), root=base_dir)
         return {"files": files, "bytes": size}
 
 # Global singleton instance

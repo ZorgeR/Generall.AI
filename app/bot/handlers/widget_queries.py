@@ -7,7 +7,7 @@ warn "unknown update type" (a later aiogram with Bot API 10.4 declares it as a f
 
 Every query is answered at once (the server waits 15 s for ``answerWidgetQuery``): ``ACK`` when the
 request reached the agent, ``{"ok":false,"error":...}`` otherwise (not a widget the agent sent with
-``allow_queries``, a forwarded copy, an unauthorized chat, the action quota, a TON wallet query: its
+``allow_queries``, a forwarded copy, an unauthorized chat, a limit used up, a TON wallet query: its
 ``type.type`` is ``sign_data`` or ``sent_transaction``, only ``data`` is handled). What the agent does
 about it reaches the widget as a change of its state (``update_widget`` → ``chatDataChanged`` /
 ``publicDataChanged``), never in the answer.
@@ -39,6 +39,7 @@ from typing import Any, Awaitable, Callable
 from aiogram import BaseMiddleware
 from aiogram.types import TelegramObject
 
+import content_log
 from bot import inbox, widgets
 from bot.auth import auth
 from bot.queue import Job, JobContext
@@ -155,7 +156,7 @@ async def _answer(bot: Any, query_id: str, outcome: dict) -> None:
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001 - an expired query (over 15 s) or a server without widgets
-        logger.debug("Could not answer widget query %s: %s", query_id, e)
+        logger.debug("Could not answer widget query %s: %s", query_id, content_log.error(e))
 
 
 async def handle_query(bot: Any, query: dict, *, copy: bool = False) -> dict:
@@ -166,7 +167,7 @@ async def handle_query(bot: Any, query: dict, *, copy: bool = False) -> dict:
     except asyncio.CancelledError:
         raise
     except Exception as e:  # noqa: BLE001 - every query gets an answer, or the widget waits for TIMEOUT
-        logger.exception("Widget query failed: %s", e)
+        logger.error("Widget query failed: %s", content_log.error(e))
         outcome = _error("the bot failed, try again")
     if query_id and bot is not None:
         await _answer(bot, query_id, outcome)
@@ -174,7 +175,7 @@ async def handle_query(bot: Any, query: dict, *, copy: bool = False) -> dict:
 
 
 async def _route(bot: Any, query: dict, *, copy: bool) -> dict:
-    from bot.limits import check_user_limits
+    from bot import limits, notices
 
     if copy:
         return _error("a forwarded copy cannot ask; open the original")
@@ -197,9 +198,11 @@ async def _route(bot: Any, query: dict, *, copy: bool) -> dict:
     record = await asyncio.to_thread(widgets.by_message, user_id, message_id)
     if record is None or not record.get("allow_queries"):
         return _error("this widget does not take requests")
-    allowed, used, limit = await asyncio.to_thread(check_user_limits, user_id)
-    if not allowed:
-        return _error(f"action limit reached ({used}/{limit})")
+    quota = await asyncio.to_thread(limits.admit, user_id)
+    if not quota.allowed:
+        if quota.total_reached:
+            notices.watch_day_budget(bot)
+        return _error(limits.limit_reason(quota))
 
     # From here on no suspension point until the request is queued or delivered.
     _same_loop()
@@ -226,7 +229,7 @@ async def _route(bot: Any, query: dict, *, copy: bool) -> dict:
     target = messages.inject_target(user_id, thread_id)
     if target is not None:
         messages.inject(
-            target, bot, user_id, limit, chat_id=int(user_id), thread_id=thread_id, message_id=None,
+            target, bot, user_id, quota.limit, chat_id=int(user_id), thread_id=thread_id, message_id=None,
             label=WIDGET_LABEL, kind=WIDGET_LABEL, error_text=ERROR_TEXT,
             prepared=inbox.Prepared(prompt=widget_prompt(record, [event]), kind=WIDGET_LABEL, label=WIDGET_LABEL),
         )
@@ -247,11 +250,11 @@ def _track(user_id: str, widget_id: str) -> None:
     try:
         _stats().track_message_received(user_id, "widget")
     except Exception as e:  # noqa: BLE001
-        logger.error("Could not count a widget request of %s: %s", user_id, e)
+        logger.error("Could not count a widget request of %s: %s", user_id, content_log.error(e))
     try:
         widgets.count_tap(user_id, widget_id)
     except Exception as e:  # noqa: BLE001
-        logger.error("Could not record a request of widget %s of %s: %s", widget_id, user_id, e)
+        logger.error("Could not record a request of widget %s of %s: %s", widget_id, user_id, content_log.error(e))
 
 
 def _forget(batch: _Batch) -> None:
@@ -262,15 +265,15 @@ def _forget(batch: _Batch) -> None:
 
 
 async def _run_widget_turn(bot: Any, batch: _Batch, ctx: JobContext) -> None:
+    from bot import limits
     from bot.agent_runner import QUIET_MARKER, run_turn
-    from bot.limits import check_user_limits
 
     _forget(batch)  # requests from now on join the running turn or start the next one
     record = await asyncio.to_thread(widgets.find, batch.user_id, batch.widget_id) or batch.record
-    _, _, limit = await asyncio.to_thread(check_user_limits, batch.user_id)
+    quota = await asyncio.to_thread(limits.get_quota, batch.user_id)
     await run_turn(
         bot=bot, user_id=batch.user_id, chat_id=int(batch.user_id), prompt=widget_prompt(record, batch.events),
-        thread_id=batch.thread_id, reply_to_message_id=record["message_id"], ctx=ctx, limit=limit,
+        thread_id=batch.thread_id, reply_to_message_id=record["message_id"], ctx=ctx, limit=quota.limit,
         header=WIDGET_HEADER, reasoning_caption=WIDGET_REASONING_CAPTION, quiet_marker=QUIET_MARKER,
     )
 

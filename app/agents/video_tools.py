@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import mimetypes
 import os
 import time
 from typing import Dict, Any
@@ -9,6 +10,9 @@ import uuid
 from google import genai
 from google.genai import types
 from google.genai.types import Image, VideoGenerationReferenceImage
+import content_log
+import safe_files
+from bot.spend import paid_request
 from models import (
     VEO_DEFAULT_SECONDS,
     VEO_EXTENSION_SECONDS,
@@ -31,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 CLOUD_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 DEFAULT_LOCATION = "us-central1"  # where Veo 3.1 GA is served
+REQUEST_TIMEOUT_MS = 600_000  # of one request (a video goes and comes inline); the SDK itself waits forever
 
 
 def _service_account_info(raw: str) -> dict:
@@ -59,6 +64,7 @@ def build_client():
     RESOURCE_PROJECT_INVALID), so with GOOGLE_CLOUD_PROJECT set the key goes to the regional,
     project-scoped address instead; Google takes a key there when it is bound to a service account.
     """
+    options = types.HttpOptions(timeout=REQUEST_TIMEOUT_MS)
     raw = (os.getenv("GOOGLE_VERTEX_CREDENTIALS") or "").strip()
     if raw:
         try:
@@ -68,7 +74,7 @@ def build_client():
             credentials = service_account.Credentials.from_service_account_info(info, scopes=[CLOUD_SCOPE])
             project = (os.getenv("GOOGLE_CLOUD_PROJECT") or "").strip() or info.get("project_id")
             location = (os.getenv("GOOGLE_CLOUD_LOCATION") or "").strip() or DEFAULT_LOCATION
-            client = genai.Client(vertexai=True, project=project, location=location, credentials=credentials)
+            client = genai.Client(vertexai=True, project=project, location=location, credentials=credentials, http_options=options)
             return client, f"Agent Platform (service account, {project}, {location})"
         except Exception as e:  # noqa: BLE001 - one bad secret must not stop the bot
             logger.error("GOOGLE_VERTEX_CREDENTIALS is unusable (%s); trying the next video credential", e)
@@ -77,10 +83,10 @@ def build_client():
         project = (os.getenv("GOOGLE_CLOUD_PROJECT") or "").strip()
         if project:
             location = (os.getenv("GOOGLE_CLOUD_LOCATION") or "").strip() or DEFAULT_LOCATION
-            client = genai.Client(vertexai=True, api_key=api_key, project=project, location=location)
+            client = genai.Client(vertexai=True, api_key=api_key, project=project, location=location, http_options=options)
             return client, f"Agent Platform (API key, {project}, {location})"
-        return genai.Client(vertexai=True, api_key=api_key), "Agent Platform (API key, express mode)"
-    return genai.Client(api_key=os.getenv("GOOGLE_API_KEY")), "Gemini API"
+        return genai.Client(vertexai=True, api_key=api_key, http_options=options), "Agent Platform (API key, express mode)"
+    return genai.Client(api_key=os.getenv("GOOGLE_API_KEY"), http_options=options), "Gemini API"
 
 
 genai_client, VIDEO_ENDPOINT = build_client()
@@ -118,6 +124,20 @@ def error_hint(error: BaseException) -> str:
         return " (This SDK call does not exist on the Agent Platform; the bot needs a code update.)"
     return ""
 
+
+def load_image(path: Path) -> Image:
+    """A workspace picture as Veo input (bytes inline), typed by its file name."""
+    return Image(image_bytes=safe_files.read_bytes(path), mime_type=mimetypes.guess_type(path.name)[0])
+
+
+def load_video(path: Path):
+    """The video to extend: inline on the Agent Platform, uploaded on the Gemini API (the only one with ``files.upload``)."""
+    if ON_AGENT_PLATFORM:
+        return types.Video(video_bytes=safe_files.read_bytes(path), mime_type="video/mp4")
+    with safe_files.local_copy(path) as copy:
+        return genai_client.files.upload(file=str(copy))
+
+
 MAX_WAIT_SECONDS = 300  # 5 minutes max
 POLL_INTERVAL_SECONDS = 20
 
@@ -133,11 +153,7 @@ class VideoTools:
         self.sender = sender
         self.trace = None  # agents.trace.ToolTrace of the current turn, set by ChainOfThoughtAgent
         self.base_path = Path("./data") / str(user_id)
-        # Create base directory if it doesn't exist
-        self.base_path.mkdir(parents=True, exist_ok=True)
-        # Create videos directory
-        self.videos_path = self.base_path / "videos"
-        self.videos_path.mkdir(parents=True, exist_ok=True)
+        self.videos_path = safe_files.ensure_dir(self.base_path / "videos")
 
         # Every tool, listed or not; the agent sees them only while VIDEO_TOOLS is on (models.py).
         self.all_tools_schema = [
@@ -351,24 +367,52 @@ class VideoTools:
         try:
             await self.sender.send_text(text)
         except Exception as e:  # noqa: BLE001
-            logger.warning("Could not send video notice: %s", e)
+            logger.warning("Could not send video notice: %s", content_log.error(e))
 
     async def _generate_and_wait(self, **kwargs):
         """Start a generate_videos operation and poll it without blocking the event loop."""
         config = kwargs.get("config")
         if ON_AGENT_PLATFORM and config is not None and getattr(config, "generate_audio", None) is None:
             config.generate_audio = VEO_GENERATE_AUDIO  # an Agent Platform option (the Gemini API refuses it)
-        operation = await asyncio.to_thread(genai_client.models.generate_videos, model=VEO_MODEL, **kwargs)
-        start = time.monotonic()
-        while not operation.done:
-            if time.monotonic() - start > MAX_WAIT_SECONDS:
-                return None
-            await asyncio.sleep(POLL_INTERVAL_SECONDS)
-            operation = await asyncio.to_thread(genai_client.operations.get, operation)
-        if not operation.result or not operation.result.generated_videos:
-            return False
-        self._record_cost(kwargs, len(operation.result.generated_videos))
-        return operation.result.generated_videos[0]
+        # Once started, the video is made and billed whether or not we wait for it (the time limit, Stop,
+        # a poll that fails); only a refused start and an operation that ends without a video are free.
+        # A stop does not reach the start request under way in its thread: when nobody waits any more, the
+        # request itself says whether Google took it.
+        accepted = gone = False
+        billed = 1
+        loop = asyncio.get_running_loop()
+
+        def on_accepted() -> None:
+            nonlocal accepted
+            accepted = True
+            if gone:
+                self._record_cost(kwargs, 1)
+
+        def begin():
+            with paid_request():
+                operation = genai_client.models.generate_videos(model=VEO_MODEL, **kwargs)
+                loop.call_soon_threadsafe(on_accepted)
+                return operation
+
+        try:
+            operation = await asyncio.to_thread(begin)
+            start = time.monotonic()
+            while not operation.done:
+                if time.monotonic() - start > MAX_WAIT_SECONDS:
+                    logger.warning("Video not ready after %d s (%s); its cost is counted", MAX_WAIT_SECONDS, VEO_MODEL)
+                    return None
+                await asyncio.sleep(POLL_INTERVAL_SECONDS)
+                operation = await asyncio.to_thread(genai_client.operations.get, operation)
+            videos = list(getattr(operation.result, "generated_videos", None) or [])
+            billed = len(videos)
+            logger.info("Video operation done in %.0f s: %d video(s)", time.monotonic() - start, billed)
+            return videos[0] if videos else False
+        except (Exception, asyncio.CancelledError):
+            billed, gone = int(accepted), not accepted
+            raise
+        finally:
+            if billed:
+                self._record_cost(kwargs, billed)
 
     def _record_cost(self, request: Dict[str, Any], videos: int) -> None:
         """Add one Veo operation's estimated cost to the turn's trace (never raises).
@@ -393,29 +437,30 @@ class VideoTools:
     async def _save_and_send(self, generated_video, filename: str, caption: str) -> Path:
         video_path = self.videos_path / filename
 
-        def _download() -> None:
+        def _save() -> None:
             # The Agent Platform returns the bytes inline (no Cloud Storage bucket is given); the
             # Gemini API returns a file to download (files.download exists only there).
             if not getattr(generated_video.video, "video_bytes", None):
                 genai_client.files.download(file=generated_video.video)
-            generated_video.video.save(str(video_path))
+            safe_files.ensure_dir(self.videos_path)
+            safe_files.write_bytes(video_path, generated_video.video.video_bytes)
 
-        await asyncio.to_thread(_download)
+        await asyncio.to_thread(_save)
         await self.sender.send_video(str(video_path), caption=caption)
         return video_path
 
-    async def _fail(self, user_text: str, error_message: str, error: BaseException | None = None) -> str:
-        error_message += error_hint(error) if error is not None else ""
-        logger.error(error_message)
+    async def _fail(self, user_text: str, what: str, error: BaseException) -> str:
+        hint = error_hint(error)
+        logger.error("%s: %s%s", what, content_log.error(error), hint)
         await self._notify(user_text)
-        return error_message
+        return f"{what}: {error}{hint}"
 
     # ------------------------------------------------------------------
     # tools
     # ------------------------------------------------------------------
     async def _video_generator(self, prompt: str, orientation: str = "horizontal", quality: str = "720p", negative_prompt: str = "", caption: str = "Here is your generated video") -> str:
         """Generate a high-quality video from text using Google's Veo model"""
-        logger.info("Generating video - prompt=%r orientation=%s quality=%s", prompt, orientation, quality)
+        logger.info("Generating video: prompt %s, %s, %s", content_log.show(prompt), orientation, quality)
         try:
             aspect_ratio = "16:9" if orientation == "horizontal" else "9:16"
             await self._notify(f"🎬 Video generation started ({aspect_ratio}, {quality})... This may take 1-2 minutes. Please wait.")
@@ -436,17 +481,17 @@ class VideoTools:
                 "Video has been sent to user via Telegram.\n"
             )
         except Exception as e:
-            return await self._fail("❌ Sorry, video generation failed. Please try again.", f"Error generating video: {str(e)}", e)
+            return await self._fail("❌ Sorry, video generation failed. Please try again.", "Error generating video", e)
 
     async def _image_to_video_generator(self, prompt: str, image_path: str, orientation: str = "horizontal", quality: str = "720p", negative_prompt: str = "", caption: str = "Here is your generated video from the image") -> str:
         """Generate a high-quality video from an image using Google's Veo model"""
-        logger.info("Generating video from image - prompt=%r image=%s", prompt, image_path)
+        logger.info("Generating video from an image: prompt %s, %s, %s", content_log.show(prompt), orientation, quality)
         try:
             image_path_obj = self._resolve_path(image_path)
-            if not image_path_obj.exists():
+            if not safe_files.is_file(image_path_obj):
                 return f"Error: The image at path {image_path} does not exist."
             aspect_ratio = "16:9" if orientation == "horizontal" else "9:16"
-            source_image = await asyncio.to_thread(Image.from_file, location=str(image_path_obj))
+            source_image = await asyncio.to_thread(load_image, image_path_obj)
             await self._notify(f"🎬 Video generation from image started ({aspect_ratio}, {quality})... This may take 1-2 minutes. Please wait.")
             config = types.GenerateVideosConfig(aspect_ratio=aspect_ratio, resolution=quality)
             if negative_prompt:
@@ -465,18 +510,18 @@ class VideoTools:
                 "Video has been sent to user via Telegram.\n"
             )
         except Exception as e:
-            return await self._fail("❌ Sorry, video generation from image failed. Please try again.", f"Error generating video from image: {str(e)}", e)
+            return await self._fail("❌ Sorry, video generation from image failed. Please try again.", "Error generating video from image", e)
 
     async def _video_from_reference_images(self, prompt: str, reference_image_paths: list, quality: str = "720p", negative_prompt: str = "", caption: str = "Here is your generated video with reference images") -> str:
         """Generate a high-quality video using reference images with Google's Veo model"""
-        logger.info("Generating video with reference images - prompt=%r images=%s", prompt, reference_image_paths)
         try:
+            logger.info("Generating video with %d reference image(s): prompt %s, %s", len(reference_image_paths), content_log.show(prompt), quality)
             reference_images = []
             for image_path in reference_image_paths:
                 image_path_obj = self._resolve_path(image_path)
-                if not image_path_obj.exists():
+                if not safe_files.is_file(image_path_obj):
                     return f"Error: The reference image at path {image_path} does not exist."
-                image = await asyncio.to_thread(Image.from_file, location=str(image_path_obj))
+                image = await asyncio.to_thread(load_image, image_path_obj)
                 reference_images.append(VideoGenerationReferenceImage(image=image, reference_type="asset"))
 
             aspect_ratio = "16:9"  # Currently only supports horizontal 16:9
@@ -498,20 +543,20 @@ class VideoTools:
                 "Video has been sent to user via Telegram.\n"
             )
         except Exception as e:
-            return await self._fail("❌ Sorry, video generation with reference images failed. Please try again.", f"Error generating video with reference images: {str(e)}", e)
+            return await self._fail("❌ Sorry, video generation with reference images failed. Please try again.", "Error generating video with reference images", e)
 
     async def _video_interpolation_generator(self, prompt: str, first_frame_path: str, last_frame_path: str, orientation: str = "horizontal", quality: str = "720p", negative_prompt: str = "", caption: str = "Here is your interpolated video") -> str:
         """Generate a high-quality video with specified first and last frames using Google's Veo model"""
-        logger.info("Generating interpolated video - prompt=%r first=%s last=%s", prompt, first_frame_path, last_frame_path)
+        logger.info("Generating interpolated video: prompt %s, %s, %s", content_log.show(prompt), orientation, quality)
         try:
             first_frame_obj = self._resolve_path(first_frame_path)
             last_frame_obj = self._resolve_path(last_frame_path)
-            if not first_frame_obj.exists():
+            if not safe_files.is_file(first_frame_obj):
                 return f"Error: The first frame at path {first_frame_path} does not exist."
-            if not last_frame_obj.exists():
+            if not safe_files.is_file(last_frame_obj):
                 return f"Error: The last frame at path {last_frame_path} does not exist."
-            first_image = await asyncio.to_thread(Image.from_file, location=str(first_frame_obj))
-            last_image = await asyncio.to_thread(Image.from_file, location=str(last_frame_obj))
+            first_image = await asyncio.to_thread(load_image, first_frame_obj)
+            last_image = await asyncio.to_thread(load_image, last_frame_obj)
             aspect_ratio = "16:9" if orientation == "horizontal" else "9:16"
             await self._notify(f"🎬 Video interpolation started ({aspect_ratio}, {quality})... This may take 1-2 minutes. Please wait.")
             config = types.GenerateVideosConfig(aspect_ratio=aspect_ratio, resolution=quality, last_frame=last_image)
@@ -531,19 +576,16 @@ class VideoTools:
                 "Video has been sent to user via Telegram.\n"
             )
         except Exception as e:
-            return await self._fail("❌ Sorry, interpolated video generation failed. Please try again.", f"Error generating interpolated video: {str(e)}", e)
+            return await self._fail("❌ Sorry, interpolated video generation failed. Please try again.", "Error generating interpolated video", e)
 
     async def _video_extension_generator(self, prompt: str, source_video_path: str, caption: str = "Here is your extended video") -> str:
         """Extend an existing video using Google's Veo model"""
-        logger.info("Extending video - prompt=%r source=%s", prompt, source_video_path)
+        logger.info("Extending a video: prompt %s", content_log.show(prompt))
         try:
             video_path_obj = self._resolve_path(source_video_path)
-            if not video_path_obj.exists():
+            if not safe_files.is_file(video_path_obj):
                 return f"Error: The source video at path {source_video_path} does not exist."
-            if ON_AGENT_PLATFORM:  # the video goes inline; files.upload exists only on the Gemini API
-                source_video = await asyncio.to_thread(types.Video.from_file, location=str(video_path_obj), mime_type="video/mp4")
-            else:
-                source_video = await asyncio.to_thread(genai_client.files.upload, file=str(video_path_obj))
+            source_video = await asyncio.to_thread(load_video, video_path_obj)
             quality = "720p"  # Currently only supports 720p for extension
             await self._notify(f"🎬 Video extension started ({quality})... This may take 1-2 minutes. Please wait.")
             config = types.GenerateVideosConfig(number_of_videos=1, resolution=quality)
@@ -561,4 +603,4 @@ class VideoTools:
                 "Video has been sent to user via Telegram.\n"
             )
         except Exception as e:
-            return await self._fail("❌ Sorry, video extension failed. Please try again.", f"Error extending video: {str(e)}", e)
+            return await self._fail("❌ Sorry, video extension failed. Please try again.", "Error extending video", e)

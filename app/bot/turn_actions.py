@@ -31,9 +31,7 @@ under the last answer message, below the follow-up rows. The handlers live in
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import os
 import re
 import secrets
 from dataclasses import asdict, dataclass, field
@@ -43,6 +41,7 @@ from typing import Any
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+import safe_files
 from bot.config import config
 from bot.status import inline_buttons
 
@@ -123,6 +122,7 @@ def strip_follow_ups_draft(text: str) -> str:
 
 # ---- the turn record -------------------------------------------------------------
 MAX_TURNS = 50  # records kept per user; older ones are pruned on save
+MAX_FILE_BYTES = 50 * 1024 * 1024  # a larger record or reasoning file is not ours: not loaded
 TURNS_DIR = "turns"
 DEFAULT_REASONING_CAPTION = "Reasoning history."
 _TURN_ID_RE = re.compile(r"[0-9a-f]{12}")
@@ -196,36 +196,21 @@ def _paths(user_id: str, turn_id: str) -> tuple[Path, Path] | None:
     return directory / f"{turn_id}.json", directory / f"{turn_id}.reasoning.txt"
 
 
-def _write_atomic(path: Path, text: str) -> None:
-    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
 def prune(user_id: str, keep: int = MAX_TURNS, protect: str | None = None) -> int:
     """Delete all but the newest ``keep`` records (by mtime) and their reasoning files. Returns the count."""
     directory = _turns_dir(user_id)
-    if directory is None or not directory.is_dir():
+    if directory is None:
         return 0
-    records: list[tuple[int, str, Path]] = []
-    for path in directory.glob("*.json"):
-        if valid_turn_id(path.stem):
-            try:
-                records.append((path.stat().st_mtime_ns, path.stem, path))
-            except OSError:
-                continue
+    records = [(entry.mtime, entry.path.stem) for entry in safe_files.files(directory, "*.json", root=config.data_dir)
+               if valid_turn_id(entry.path.stem)]
     records.sort(reverse=True)
     removed = 0
-    for _, turn_id, path in records[max(0, keep):]:
+    for _, turn_id in records[max(0, keep):]:
         if turn_id == protect:
             continue
-        for stale in (path, directory / f"{turn_id}.reasoning.txt"):
+        for stale in _paths(user_id, turn_id):
             try:
-                stale.unlink(missing_ok=True)
+                safe_files.unlink(stale, root=config.data_dir)
             except OSError as e:
                 logger.debug("Could not prune %s: %s", stale, e)
         removed += 1
@@ -237,15 +222,15 @@ def _save_sync(user_id: str, record: TurnRecord, reasoning: str | None) -> None:
     if paths is None:
         raise ValueError(f"invalid user or turn id: {user_id!r} / {record.id!r}")
     record_path, reasoning_path = paths
-    record_path.parent.mkdir(parents=True, exist_ok=True)
+    safe_files.ensure_dir(record_path.parent, root=config.data_dir)
     record.has_reasoning = bool(reasoning)
     # The reasoning file first: a record that says has_reasoning always has its file.
     if reasoning:
-        _write_atomic(reasoning_path, reasoning)
+        safe_files.write_text(reasoning_path, reasoning, root=config.data_dir)
     try:
-        _write_atomic(record_path, json.dumps(record.to_dict(), ensure_ascii=False, indent=2))
+        safe_files.write_json(record_path, record.to_dict(), root=config.data_dir)
     except BaseException:
-        reasoning_path.unlink(missing_ok=True)
+        safe_files.unlink(reasoning_path, root=config.data_dir)
         raise
     try:
         prune(user_id, protect=record.id)
@@ -264,8 +249,8 @@ def load(user_id: str, turn_id: str) -> TurnRecord | None:
     if paths is None:
         return None
     try:
-        data = json.loads(paths[0].read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
+        data = safe_files.read_json(paths[0], MAX_FILE_BYTES, root=config.data_dir)
+    except (OSError, ValueError, RecursionError) as e:
         logger.debug("Turn %s of %s not loaded: %s", turn_id, user_id, e)
         return None
     record = TurnRecord.from_dict(data)
@@ -278,8 +263,8 @@ def load_reasoning(user_id: str, turn_id: str) -> str | None:
     if paths is None:
         return None
     try:
-        return paths[1].read_text(encoding="utf-8") or None
-    except OSError:
+        return safe_files.read_text(paths[1], limit=MAX_FILE_BYTES, root=config.data_dir) or None
+    except (OSError, ValueError):
         return None
 
 

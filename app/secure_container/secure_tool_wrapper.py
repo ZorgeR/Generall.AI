@@ -4,6 +4,7 @@ import json
 import logging
 from pathlib import Path
 from typing import Dict, Any, List, Optional
+import content_log
 from .container_manager import ContainerManager
 
 # Set up logging
@@ -67,7 +68,7 @@ class SecureToolWrapper:
         Returns:
             Command output
         """
-        logger.info(f"Running terminal command in secure container for user {user_id}: {command}")
+        logger.info(f"Running terminal command in secure container for user {user_id}: {content_log.show(command)}")
         return self.container_manager.run_command(user_id, command, timeout, network_enabled)
     
     def wrap_python_execution(self, user_id: str, code: str, timeout: int = 60, network_enabled: bool = False) -> str:
@@ -146,7 +147,7 @@ class SecureToolWrapper:
         Returns:
             Installation output
         """
-        logger.info(f"Installing {manager} package {package_name} in secure container for user {user_id}")
+        logger.info(f"Installing {manager} package(s) in secure container for user {user_id}")
         return self.container_manager.install_package(user_id, package_name, timeout=timeout, manager=manager)
     
     def cleanup(self):

@@ -426,6 +426,53 @@ async def test_image_usage_and_cost_reach_the_turn_trace(workspace, monkeypatch)
     assert abs(tools.trace.cost_usd - expected) < 1e-9
 
 
+@pytest.mark.parametrize("args, model", [
+    ({"prompt": "x"}, models.GPT_IMAGE_MODEL),
+    ({"prompt": "x", "engine": "story"}, models.GEMINI_IMAGE_MODEL_FLASH),
+])
+async def test_a_picture_nobody_waits_for_any_more_is_still_counted(workspace, monkeypatch, args, model):
+    """Stop cannot interrupt the request in its worker thread: the provider draws, and bills, to the end."""
+    import asyncio
+    import threading
+
+    from agents.trace import ToolTrace
+
+    started, finish = threading.Event(), threading.Event()
+
+    def slowly(result):
+        started.set()
+        finish.wait(5)
+        return result
+
+    class Slow(FakeImages):
+        def generate(self, **kw):
+            result = self._result()
+            result.usage = SimpleNamespace(input_tokens=10, output_tokens=1000)
+            return slowly(result)
+
+    gemini = SimpleNamespace(candidates=[], usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=1000))
+    tools, sender = make_tools(monkeypatch, Slow())
+    monkeypatch.setattr("agents.image_tools.genai_client",
+                        lambda: SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kw: slowly(gemini))))
+    tools.trace = ToolTrace()
+    task = asyncio.create_task(tools.execute_tool("generate_image", args))
+    await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not tools.trace.usage_by_model  # not known yet ...
+
+    late = []
+    tools.trace.on_late_usage = lambda *usage: late.append(usage)  # ... so it is a late addition to the stopped turn
+    finish.set()
+    for _ in range(100):
+        if late:
+            break
+        await asyncio.sleep(0.01)
+    assert late[0][0] == model and late[0][2] == pytest.approx(tools.trace.model_cost(model)) and late[0][2] >= 0.03
+    assert not sender.documents
+
+
 async def test_no_trace_or_no_usage_is_not_an_error(workspace, monkeypatch):
     tools, sender = make_tools(monkeypatch, FakeImages())
     assert tools.trace is None

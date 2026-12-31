@@ -25,6 +25,7 @@ import bot.streaming as streaming
 from bot import questions, rich
 from bot.handlers import messages
 from bot.handlers import settings_ui as su
+from bot.limits import Quota
 from bot.queue import Job, JobContext, QueueManager
 from bot.sender import ChatSender
 from bot.settings import UserSettings
@@ -413,7 +414,7 @@ async def test_an_agent_reminder_stores_the_answer_without_the_follow_ups_block(
     from reminders_store import reminders_store
 
     use_agent(monkeypatch)
-    monkeypatch.setattr(jobs, "check_user_limits", lambda uid: (True, 0, None))
+    monkeypatch.setattr(jobs, "admit", lambda uid, **kw: Quota(0, None))
     reminder = await reminders_store.add(USER, {
         "text": "Report on X", "type": "agent", "status": "processing", "time": datetime.now(timezone.utc).isoformat(),
     })
@@ -447,10 +448,17 @@ ROUTING = {
     "usage_show": "usage_ui.usage_button",
     "usage_reset": "usage_ui.usage_button",
     "usage_resetyes_2": "usage_ui.usage_button",
+    "usage_ask": "usage_ui.usage_button",
     "grant_bonus_42": "grants_ui.grant_button",
     "grant_resets_all": "grants_ui.grant_button",
     "grant_give_0123abcd_250": "grants_ui.grant_button",
     "grant_send_0123abcd": "grants_ui.grant_button",
+    "grant_budget_42": "grants_ui.grant_button",
+    "grant_setbudget_42_default": "grants_ui.grant_button",
+    "grant_askadd_42_100": "grants_ui.grant_button",
+    "grant_askbudget_42_50": "grants_ui.grant_button",
+    "grant_askno_42": "grants_ui.grant_button",
+    "grant_day_2026-12-30_75": "grants_ui.grant_button",
     "profile_refresh": "profile_ui.profile_button",
     "profile_clear_yes": "profile_ui.profile_button",
     "mcp_toggle_github": "mcp_ui.mcp_button",
