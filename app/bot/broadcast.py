@@ -62,7 +62,7 @@ def reset_notice(text: str, resets: int, expires_at: datetime | None, zone) -> s
     """The admin's message exactly as written (its entities keep their offsets), then the facts."""
     return (
         f"{text}\n\n🎟 {plural(resets, 'limit reset')}, {valid_until(expires_at, zone)}\n"
-        "A reset sets your used actions back to 0. Use it whenever you like in /usage."
+        "A reset sets your used actions back to 0. Use it in /usage when you need it."
     )
 
 

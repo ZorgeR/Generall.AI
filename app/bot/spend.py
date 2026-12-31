@@ -2,8 +2,14 @@
 
 The action limit (``bot.limits``) counts messages and tool calls, but a video costs a thousand times
 more than asking for the time. These limits count money, from the estimates in ``models.py`` that
-``usage_events`` keeps. ``USER_BUDGET_USD`` (the admin can set another amount per user in ``/stats``)
-and ``DAILY_BUDGET_USD`` (the admin can raise it for one day); 0 = no limit.
+``usage_events`` keeps. The amounts, 0 = no limit, first match wins:
+
+* a user: the one the admin gave this user, the one set for each user, ``USER_BUDGET_USD``;
+* every day: the one the admin set for every day, ``DAILY_BUDGET_USD``. One given for today only counts
+  when it is the larger one.
+
+The admin sets them in ``/stats`` and they are kept in ``stats.db``, so they apply at once and outlive a
+deploy; the environment variables only count until then.
 
 Who is held back: users by both. The admin's own messages by neither, but everything they cost
 counts towards the day; the admin's scheduled tasks and other turns nobody is waiting for
@@ -37,6 +43,7 @@ from bot.config import config
 logger = logging.getLogger(__name__)
 
 WINDOW_DAYS = 30
+DAY, USER = "day", "user"  # the two budgets that can be set for good: of everyone per day, of each user
 ALERT_LEVELS = (100, 80)  # percent of the day's budget at which the admin is told, highest first
 
 _turns: set["TurnSpend"] = set()  # running turns whose usage is not in stats.db yet
@@ -111,10 +118,25 @@ def pending(user_id: str | None = None) -> float:
     return turns + holds
 
 
+def server_budget(kind: str) -> float | None:
+    """What the environment says, None = no limit; it counts until the admin sets an amount."""
+    return (config.daily_budget_usd if kind == DAY else config.user_budget_usd) or None
+
+
+def default_budget(kind: str) -> float | None:
+    """The budget of every ``DAY`` for everyone together, or of each ``USER`` without one of their own;
+    None = no limit."""
+    own = _tracker().get_default_budget(kind)
+    return server_budget(kind) if own is None else own or None
+
+
 def day_budget() -> float | None:
-    """Today's budget for everyone together, None when there is none."""
-    own = _tracker().get_day_budget(today())
-    return (config.daily_budget_usd if own is None else own) or None
+    """Today's budget for everyone together, None when there is none: that of every day, or what the admin
+    gave today when that is more. So a change for every day never takes back what today was given."""
+    own, usual = _tracker().get_day_budget(today()), default_budget(DAY)
+    if own is None or usual is None:
+        return usual
+    return max(own, usual) if own else None
 
 
 def status(user_id: str, *, unattended: bool = False) -> Spend:
@@ -123,7 +145,7 @@ def status(user_id: str, *, unattended: bool = False) -> Spend:
     tracker = _tracker()
     admin = auth.is_admin(user_id)
     own = None if admin else tracker.get_user_budget(user_id)
-    budget = None if admin else (config.user_budget_usd if own is None else own) or None
+    budget = None if admin else default_budget(USER) if own is None else own or None
     total_budget = None if admin and not unattended else day_budget()
     return Spend(
         user_usd=tracker.get_spend(user_id, WINDOW_DAYS) + pending(user_id),

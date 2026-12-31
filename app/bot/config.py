@@ -73,7 +73,8 @@ class Config:
     data_dir: str = "data"
     message_window_seconds: float = 1.5
     # Spending limits in USD (estimates from models.py), 0 = none; see bot/spend.py
-    user_budget_usd: float = 25.0  # per user, rolling 30 days, unless the admin set another one
+    # The budgets are the starting values: what the admin sets in /stats replaces them (stats.db).
+    user_budget_usd: float = 25.0  # per user, rolling 30 days
     daily_budget_usd: float = 50.0  # everyone together, per UTC day
     max_agent_tasks: int = 10  # scheduled agent tasks one user can have at a time, 0 = any number
 

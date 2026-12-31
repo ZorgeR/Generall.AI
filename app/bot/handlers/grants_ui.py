@@ -1,7 +1,9 @@
-"""What the admin gives users on top of their limits: bonus actions, limit resets, a larger budget (``grant_*`` buttons).
+"""What the admin gives users on top of their limits (bonus actions, limit resets, a larger budget) and the
+budget of the whole bot (``grant_*`` buttons).
 
-Reached from ``/stats``: "🎁 Add Bonus", "🎟 Limit Resets" and "💵 Budget" on a user's page, "🎟 Limit
-resets for everyone" on the main page. Admin-only through the router's middleware, like ``stats_ui``.
+Reached from ``/stats``: "🎁 Add Bonus", "🎟 Limit Resets" and "💵 Budget" on a user's page, "💵 Bot budget"
+and "🎟 Limit resets for everyone" on the main page. Admin-only through the router's middleware, like
+``stats_ui``.
 
 A bonus is one tap on an amount: the user gets it and is told at once. Limit resets are a short
 form edited in place: how many, valid until when (a preset or a typed date), the message for the
@@ -10,6 +12,9 @@ what users will read and a last confirmation. ``bot.broadcast`` does the sending
 
 Callback data: ``grant_bonus_<uid>``, ``grant_resets_<uid|all>`` and ``grant_budget_<uid>`` open a page;
 ``grant_setbudget_<uid>_<usd|default>`` sets an amount (0 = unlimited);
+``grant_total`` opens the bot's budget, ``grant_total_<day|user>`` the amounts for every day or each user,
+``grant_settotal_<day|user>_<usd|default>`` sets one for good (``bot.spend``: no deploy needed) and
+``grant_today_<YYYY-MM-DD>_<usd|usual>`` today's only;
 ``grant_<action>_<token>[_<value>]`` acts on it. Every page gets a new token, so a second tap on the
 same button or a button of an older page does nothing. The form lives in memory: a restart or a
 newly opened form ends it, and nothing was given before the confirmation.
@@ -19,7 +24,7 @@ request for more (``send_request``: ``grant_askadd_<uid>_<n>``, ``grant_askbudge
 ``grant_askno_<uid>``; each answer counts once per message, whatever is tapped twice, through
 ``stats_tracker.claim_notice``) and the warning that today's budget is nearly or all used up
 (``bot.notices``: ``grant_day_<YYYY-MM-DD>_<usd>``, good for that UTC day only, 0 = no limit). A
-budget is always an amount, never "more by", and a button never lowers one.
+budget is always an amount, never "more by", and the button of such a message never lowers one.
 """
 from __future__ import annotations
 
@@ -35,9 +40,8 @@ from aiogram import Bot, F, Router
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageEntity
 
 import content_log
-from bot import broadcast, notices, spend, timezones
+from bot import broadcast, notices, spend, stats_report, timezones
 from bot.auth import auth
-from bot.config import config
 from bot.handlers import stats_ui
 from bot.jobs import user_zone
 from bot.limits import LIMIT_WINDOW_DAYS, Quota, get_quota, plural
@@ -51,7 +55,7 @@ router = Router(name="grants")
 ALL = "all"
 BONUS_AMOUNTS = (100, 250, 500, 1000)
 REQUEST_AMOUNTS = (100, 250)  # on a user's request for more
-BUDGETS = (5, 10, 25, 50, 100, 250)  # USD for 30 days
+BUDGETS = (5, 10, 25, 35, 50, 75, 100, 250)  # USD for 30 days, one user
 RESET_COUNTS = (1, 2, 3, 5)
 VALID_DAYS = (7, 14, 30, 90)
 MAX_TEXT = 3500  # UTF-16 units, as Telegram counts; leaves room for the lines added below the message
@@ -202,6 +206,15 @@ async def give_bonus(message: Message, bot: Bot, user_id: str, amount: int) -> N
 
 
 # ---- the budget in dollars ------------------------------------------------------------------
+def _amount(budget: float | None, none: str = "no limit") -> str:
+    return none if budget is None else spend.usd(budget)
+
+
+def _presets(amounts: tuple[int, ...], prefix: str) -> list[list[InlineKeyboardButton]]:
+    buttons = [_button(f"${n}", f"{prefix}_{n}") for n in amounts]
+    return [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+
+
 async def show_budget(message: Message, bot: Bot, user_id: str) -> None:
     name = escape_markdown(await stats_ui.get_telegram_user_display_name(bot, user_id))
     quota = await asyncio.to_thread(get_quota, user_id)
@@ -212,14 +225,13 @@ async def show_budget(message: Message, bot: Bot, user_id: str) -> None:
     now = "Unlimited" if quota.budget_usd is None else spend.usd(quota.budget_usd)
     if quota.budget_is_default:
         now += " (default)"
-    presets = [_button(f"${n}", f"grant_setbudget_{user_id}_{n}") for n in BUDGETS]
-    default = spend.usd(config.user_budget_usd) if config.user_budget_usd else "unlimited"
+    default = _amount(await asyncio.to_thread(spend.default_budget, spend.USER), "unlimited")
     await edit_md(
         message,
         f"{title}Current budget: *{now}*\nSpent ({LIMIT_WINDOW_DAYS}d): *{spend.usd(quota.spent_usd)}*\n\n"
         f"What this user's messages and tools may cost in {LIMIT_WINDOW_DAYS} days:",
         InlineKeyboardMarkup(inline_keyboard=[
-            presets[:3], presets[3:],
+            *_presets(BUDGETS, f"grant_setbudget_{user_id}"),
             [_button("♾ Unlimited", f"grant_setbudget_{user_id}_0"), _button(f"Default ({default})", f"grant_setbudget_{user_id}_default")],
             [_back(user_id)],
         ]),
@@ -292,8 +304,10 @@ def budget_notice(quota: Quota) -> str:
 
 
 async def _give_budget(bot: Bot, user_id: str, amount: float, quota: Quota) -> str:
-    if quota.budget_usd is None or quota.budget_usd >= amount:  # changed on the user's page meanwhile
-        return f"The budget is already {'unlimited' if quota.budget_usd is None else spend.usd(quota.budget_usd)}."
+    if quota.budget_usd is None or quota.budget_usd >= amount:  # changed meanwhile
+        result = f"The budget is already {'unlimited' if quota.budget_usd is None else spend.usd(quota.budget_usd)}."
+        # on the user's page: they were told then. For each user: nobody was, and this one is waiting for an answer
+        return f"{result} {await _tell(bot, user_id, budget_notice(quota))}" if quota.budget_is_default else result
     await asyncio.to_thread(stats_tracker.set_user_budget, user_id, amount)
     logger.info("Admin set the budget of %s to %s", user_id, spend.usd(amount))
     return f"✅ Budget {spend.usd(amount)}. {await _tell(bot, user_id, budget_notice(await asyncio.to_thread(get_quota, user_id)))}"
@@ -342,22 +356,116 @@ async def answer_request(callback: CallbackQuery, message: Message, bot: Bot, ac
     await _show_result(message, result, markup if action == "askno" else _request_keyboard(user_id, quota, answered=True))
 
 
-# ---- today's budget for everyone ------------------------------------------------------------
+# ---- the bot's budget: everyone together ------------------------------------------------------
+def _raise_today(day: str, amount: float) -> str:
+    """Give today more (0 = no limit), never less; what to say about it. Blocking."""
+    now = spend.day_budget()
+    if now is None or 0 < amount <= now:
+        return f"Today's budget is already {'without a limit' if now is None else spend.usd(now)}."
+    stats_tracker.set_day_budget(day, amount)
+    logger.info("Admin set the budget of %s to %s", day, _amount(amount or None))
+    result = f"✅ Today's budget is now {spend.usd(amount)}." if amount else "✅ No limit today."
+    return f"{result} Tomorrow the usual one applies again."
+
+
+async def _is_over(callback: CallbackQuery, day: str) -> bool:
+    if day == spend.today():
+        return False
+    await _answer(callback, f"This was for {day} (UTC). A new day has begun, with its own budget.")
+    return True
+
+
 async def set_day_budget(callback: CallbackQuery, message: Message, bot: Bot, day: str, amount: float) -> None:
-    if day != spend.today():
-        await _answer(callback, f"This was for {day} (UTC). A new day has begun, with its own budget.")
+    """A button under an alert (``bot.notices``)."""
+    if await _is_over(callback, day):
         return
     await _answer(callback)
-    now = await asyncio.to_thread(spend.day_budget)
-    if now is None or 0 < amount <= now:
-        result = f"Today's budget is already {'without a limit' if now is None else spend.usd(now)}."
-    else:
-        await asyncio.to_thread(stats_tracker.set_day_budget, day, amount)
-        logger.info("Admin set the budget of %s to %s", day, spend.usd(amount) if amount else "no limit")
-        result = f"✅ Today's budget is now {spend.usd(amount)}." if amount else "✅ No limit today."
-        result += " Tomorrow the usual one applies again."
-    await _show_result(message, result, None)
+    result = await asyncio.to_thread(_raise_today, day, amount)
+    await _show_result(message, result, InlineKeyboardMarkup(inline_keyboard=[[notices.TOTAL_BUTTON]]))
     notices.watch_day_budget(bot)  # already spent more than the new amount: say so, with larger ones to choose from
+
+
+def _total_page() -> tuple[str, InlineKeyboardMarkup]:
+    """What the bot may cost, now and for good. Blocking."""
+    today, usual, each = spend.day_budget(), spend.default_budget(spend.DAY), spend.default_budget(spend.USER)
+    spent = stats_tracker.get_spend_today() + spend.pending()
+    today_only = today != usual
+
+    def note(kind: str) -> str:
+        return " (default)" if stats_tracker.get_default_budget(kind) is None else ""
+
+    lines = [
+        "💵 *Bot budget*",
+        "",
+        f"Today: *{spend.usd(spent)}* of *{_amount(today)}*" + (" (today only)" if today_only else ""),
+    ]
+    if today is not None:
+        lines.append(f"`{stats_report.meter(spent, today)}`" + (" ⛔ used up" if spent >= today else ""))
+    lines += [
+        f"Every day: *{_amount(usual)}*{note(spend.DAY)}",
+        f"Each user: *{_amount(each)}*" + (f" for {LIMIT_WINDOW_DAYS} days" if each is not None else "") + note(spend.USER),
+        "",
+        "Today and every day count everyone together, you included. A day begins at 00:00 UTC. "
+        "Changes work at once and stay after a deploy.",
+    ]
+    rows = [] if today is None else notices.day_buttons(today, spent, "today")
+    if today_only:
+        rows.append([_button(f"↩️ Today as every day ({_amount(usual)})", f"grant_today_{spend.today()}_usual")])
+    rows += [
+        [_button("📅 Every day", f"grant_total_{spend.DAY}"), _button("👤 Each user", f"grant_total_{spend.USER}")],
+        [_back(ALL)],
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def show_total(message: Message, result: str = "") -> None:
+    text, markup = await asyncio.to_thread(_total_page)
+    await edit_md(message, f"{result}\n\n{text}" if result else text, markup)
+
+
+async def show_total_amounts(message: Message, kind: str) -> None:
+    """The amounts to choose from, for every day or each user."""
+    now, server = await asyncio.to_thread(spend.default_budget, kind), spend.server_budget(kind)
+    if kind == spend.DAY:
+        title, amounts, name = "📅 *Budget for every day*", notices.DAY_BUDGETS, "DAILY_BUDGET_USD"
+        what = "What everyone together may cost in one day (UTC), from today on. If you gave today a larger amount, today keeps it."
+    else:
+        title, amounts, name = "👤 *Budget for each user*", BUDGETS, "USER_BUDGET_USD"
+        what = f"What one user may cost in {LIMIT_WINDOW_DAYS} days. Users with a budget of their own keep it."
+    await edit_md(
+        message,
+        f"{title}\n\nNow: *{_amount(now)}*\n\n{what}\n\nThe default is `{name}` from the server. It counts until you choose an amount here.",
+        InlineKeyboardMarkup(inline_keyboard=[
+            *_presets(amounts, f"grant_settotal_{kind}"),
+            [_button("♾ No limit", f"grant_settotal_{kind}_0"), _button(f"Default ({_amount(server)})", f"grant_settotal_{kind}_default")],
+            [_button("⬅️ Back", "grant_total")],
+        ]),
+    )
+
+
+async def set_total(message: Message, bot: Bot, kind: str, value: str) -> None:
+    """An amount for good: it is in ``stats.db`` and counts from this moment on."""
+    await asyncio.to_thread(stats_tracker.set_default_budget, kind, None if value == "default" else float(value))
+    now = _amount(await asyncio.to_thread(spend.default_budget, kind))
+    logger.info("Admin set the budget of %s to %s", "every day" if kind == spend.DAY else "each user", now)
+    await show_total(message, f"✅ {'Every day' if kind == spend.DAY else 'Each user'}: {now}.")
+    if kind == spend.DAY:
+        notices.watch_day_budget(bot)
+
+
+async def set_today(callback: CallbackQuery, message: Message, bot: Bot, day: str, value: str) -> None:
+    """Today's buttons of the page: more for today only, or back to the budget of every day."""
+    over = await _is_over(callback, day)
+    result = ""
+    if not over:
+        await _answer(callback)
+        if value == "usual":
+            await asyncio.to_thread(stats_tracker.set_day_budget, day, None)
+            logger.info("Admin set the budget of %s back to that of every day", day)
+        else:
+            result = await asyncio.to_thread(_raise_today, day, float(value))
+    await show_total(message, result)
+    notices.watch_day_budget(bot)
 
 
 # ---- limit resets: the form ---------------------------------------------------------
@@ -382,7 +490,7 @@ async def start_form(message: Message, bot: Bot, audience: str) -> None:
     _form = form = Form(chat_id=message.chat.id, audience=audience, users=users, left_out=left_out)
     await edit_md(
         message,
-        f"{title}\n\n{who}\n\nA reset sets a user's used actions back to 0. They use it when they want.\n\n"
+        f"{title}\n\n{who}\n\nA reset sets a user's used actions back to 0. They use it when they need it.\n\n"
         "How many per user?",
         _form_keyboard(form, [[(str(n), "count", n) for n in RESET_COUNTS]]),
     )
@@ -533,6 +641,17 @@ async def grant_button(callback: CallbackQuery, bot: Bot) -> None:
         return
     if action == "day":
         await set_day_budget(callback, message, bot, target, float(value))
+        return
+    if action == "today":
+        await set_today(callback, message, bot, target, value)
+        return
+    if action == "total":
+        await _answer(callback)
+        await (show_total_amounts(message, target) if target else show_total(message))
+        return
+    if action == "settotal":
+        await _answer(callback)
+        await set_total(message, bot, target, value)
         return
 
     # From here on the button belongs to one page. Its token is taken before the first await, so

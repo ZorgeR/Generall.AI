@@ -235,7 +235,7 @@ async def test_everyone_is_told_once_and_the_admin_gets_the_result(tracker, monk
     assert len(bot.sent) == 118 and len({m["chat_id"] for m in bot.sent}) == 118
     assert bot.to("103") == [
         "Happy New Year!\n\n🎟 2 limit resets, valid until 2099-01-07 22:59 (UTC)\n"
-        "A reset sets your used actions back to 0. Use it whenever you like in /usage."]
+        "A reset sets your used actions back to 0. Use it in /usage when you need it."]
     assert "2099-01-07 17:59 (America/New_York, UTC-5)" in bot.to("100")[0]  # their own time
     assert bot.sent[0]["reply_markup"].inline_keyboard[0][0].callback_data == "usage_show"
     report = bot.edits[-1]

@@ -91,7 +91,7 @@ GALL.AI (General AI) is a sophisticated multimodal agent system with telegram bo
 - **💵 Spending limits**: a budget in dollars per user and one for everyone per day; scheduled tasks pause when it is
   used up, and **🙋 Ask for more** sends the admin a request they answer with one tap
 - **🎁 Bonuses and limit resets**: the admin gives a user extra actions, or one user or everyone limit resets with a
-  message and an expiry date; users are notified and use a reset when they want
+  message and an expiry date; users are notified and use a reset when they need it
 - **🔌 Advanced Agent Architecture**: Powered by a modular agent system with specialized tools for different tasks
 - **🔍 Web Search**: Search the web for up-to-date information using multiple providers (Perplexity, Tavily)
 - **🧩 Reasoning Systems**: Multiple stages of reasoning with critique and judge mechanisms
@@ -403,18 +403,23 @@ judge rounds, personality prompt, image variants). `/usage` hints at Fast when c
 prompts; the same commands appear in Telegram's "/" menu. `/usage` shows your own last 30 days:
 actions against your quota, requests, answers, tool calls, tokens in/out with the cached share, the
 estimated cost and a 7-day cost sparkline, active reminders and the size of your workspace. It also shows
-your bonus actions and limit resets, and **🎟 Use a limit reset** starts your count over.
+your bonus actions and limit resets, and **🎟 Use a limit reset** starts your count over. A reset brings back actions,
+not budget, so the button is not there while your budget is what stops you.
 
 ### 💵 Spending limits
 
 Actions count messages and tool calls, but a video costs a thousand times more than asking for the time. So there are
 also limits in dollars, estimated from the providers' prices:
 
-- **Per user**: $25 over the last 30 days (`USER_BUDGET_USD`). The admin gives a user another budget in `/stats` → a
-  user → **💵 Budget**.
-- **Everyone together**: $50 per day (`DAILY_BUDGET_USD`, UTC). The admin is told at 80% and at 100% and can raise it
-  for that day with one tap. The admin's own messages always work; their scheduled tasks stop with the day's budget.
+- **Per user**: $25 over the last 30 days. The admin gives a single user another budget in `/stats` → a user →
+  **💵 Budget**.
+- **Everyone together**: $50 per day (UTC). The admin is told at 80% and at 100% and can raise it for that day with one
+  tap. The admin's own messages always work; their scheduled tasks stop with the day's budget.
 - **Scheduled tasks**: at most 10 agent tasks per user (`MAX_AGENT_TASKS`).
+
+The admin changes both amounts in `/stats` → **💵 Bot budget**: for today only, for every day, and for each user. A
+change works at once, without a deploy, and stays after one. `DAILY_BUDGET_USD` and `USER_BUDGET_USD` are only the
+values the bot starts with.
 
 When something is used up, the bot says what and when you can go on. A running answer ends with what it has, messages
 still waiting are not started, an expensive picture or video is refused when its cost is not left, repeating tasks pause (you are told once) and a
@@ -727,7 +732,8 @@ The application is configured via environment variables in the `.env` file. Key 
 ### 💵 Spending limits and logs
 
 - `USER_BUDGET_USD`: what one user may cost over 30 days (default: 25; 0 = no limit)
-- `DAILY_BUDGET_USD`: what everyone together may cost per UTC day (default: 50; 0 = no limit)
+- `DAILY_BUDGET_USD`: what everyone together may cost per UTC day (default: 50; 0 = no limit). Both are starting values:
+  an amount the admin sets in `/stats` → 💵 Bot budget wins
 - `MAX_AGENT_TASKS`: scheduled agent tasks one user can have at a time (default: 10; 0 = any number)
 - `LOG_CONTENT`: write messages, tool arguments and results into the server log (default: false: only their sizes
   are logged). For debugging on your own machine; leave it off wherever other people use the bot
@@ -847,7 +853,8 @@ parentheses; see the commented block in `.env.example`):
 9. Admins see token usage and estimated cost per user and in total in `/stats`: a dashboard image
    (messages per day by type, cost per day, top tools, top spenders or a user's hours of activity) and
    a compact text view with bars, a daily sparkline and changes against the previous 30 days. A user's page
-   there sets the limit and the budget, gives a bonus or limit resets, and blocks the user.
+   there sets the limit and the budget, gives a bonus or limit resets, and blocks the user; **💵 Bot budget** on the
+   main page sets what the whole bot may cost.
 
 ### ⏳ Queues and isolation
 
@@ -933,8 +940,10 @@ that hostname with a Configuration Rule instead of changing the whole zone. **Fl
   startup log line "OAuth callback endpoint listening on …"
 - **🕒 Sharing a location answers "I can't tell the time zone"**: the optional `timezonefinder` package is not
   installed (a commented line in `app/requirements.txt`); install it, or set the zone with `/timezone <city>`
-- **💵 "The bot has used its budget for today"**: raise `DAILY_BUDGET_USD`, or tap a button of the alert the admin got;
-  "you've used your budget" is the user's own: `/stats` → the user → 💵 Budget
+- **💵 "The bot has used its budget for today"**: raise it in `/stats` → 💵 Bot budget, or tap a button of the
+  alert the admin got; "you've used your budget" is the user's own: `/stats` → the user → 💵 Budget
+- **💵 Changing `DAILY_BUDGET_USD` or `USER_BUDGET_USD` does nothing**: an amount set in `/stats` → 💵 Bot budget wins;
+  tap *Default* there to use the server's again
 - **📁 A file the admin linked into `data/` is not found**: the bot does not follow links there; put the real file in
   place, or point `MCP_SERVERS_FILE` / `OAUTH_TLS_CERT` / `OAUTH_TLS_KEY` at it (the startup log names such links)
 - **❌ "The AI provider is rate-limiting us" / "is overloaded"**: the bot already retried three times with

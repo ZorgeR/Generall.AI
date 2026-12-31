@@ -6,7 +6,8 @@ user's limit resets are valid, and a hint that the Fast preset lowers cost. "�
 (``usage_refresh``) collects again and edits the message in place. The admin sees their own numbers
 like everyone else.
 
-"🎟 Use a limit reset" (``usage_reset``, also under the "limit reached" answer) asks first;
+"🎟 Use a limit reset" (``usage_reset``, also under the "limit reached" answer; only while it helps,
+``Quota.can_reset``) asks first;
 ``usage_resetyes_<left>`` spends one, but only while the user still has exactly ``<left>``, so a
 double tap costs one. ``usage_show`` (under the admin's notifications) sends the page as a new message.
 
@@ -125,6 +126,8 @@ def grant_lines(view: UsageView) -> list[str]:
         until = (f"until {escape_markdown(timezones.format_local(ticket.expires_at, view.zone))}"
                  if ticket.expires_at else "no expiry date")
         lines.append(f"🎟 *{plural(ticket.left, 'limit reset')}:* {until}")
+    if q.tickets and q.blocked_by in ("budget", "total"):  # why there is no button for them now
+        lines.append("_A limit reset brings back actions, not budget: it only helps once there is budget again._")
     return lines
 
 
@@ -208,7 +211,8 @@ async def ask_reset(message: Message, user_id: str) -> None:
 
 
 async def use_reset(message: Message, user_id: str, expected_left: int) -> None:
-    done = await asyncio.to_thread(_tracker().use_reset, user_id, expected_left, LIMIT_WINDOW_DAYS)
+    quota = await asyncio.to_thread(get_quota, user_id)  # a budget may be used up since the question was asked
+    done = quota.can_reset and await asyncio.to_thread(_tracker().use_reset, user_id, expected_left, LIMIT_WINDOW_DAYS)
     if done:
         logger.info("%s used a limit reset", user_id)
     text, markup = await usage_page(user_id)

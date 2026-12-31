@@ -145,10 +145,13 @@ class StatsTracker:
     @staticmethod
     def _init_budgets(conn: sqlite3.Connection) -> None:
         """Spending limits in USD (bot/spend.py) that differ from the configured defaults."""
-        # A user's own 30-day budget; 0 = unlimited, no row = USER_BUDGET_USD
+        # A user's own 30-day budget; 0 = unlimited, no row = that of each user
         conn.execute("CREATE TABLE IF NOT EXISTS user_budgets (user_id TEXT PRIMARY KEY, budget_usd REAL NOT NULL)")
-        # Everyone's budget for one UTC day (YYYY-MM-DD), raised by the admin; no row = DAILY_BUDGET_USD
+        # Everyone's budget for one UTC day (YYYY-MM-DD), raised by the admin; no row = that of every day
         conn.execute("CREATE TABLE IF NOT EXISTS day_budgets (day TEXT PRIMARY KEY, budget_usd REAL NOT NULL)")
+        # The budgets the admin set for good: "day" (everyone together, every day), "user" (each user without
+        # a row in user_budgets); no row = DAILY_BUDGET_USD / USER_BUDGET_USD
+        conn.execute("CREATE TABLE IF NOT EXISTS default_budgets (kind TEXT PRIMARY KEY, budget_usd REAL NOT NULL)")
         # Things to be said or done once ("paused:<uid>", "daily80:<day>"), see claim_notice
         conn.execute("CREATE TABLE IF NOT EXISTS notices (key TEXT PRIMARY KEY, at TEXT NOT NULL)")
 
@@ -801,16 +804,36 @@ class StatsTracker:
             conn.commit()
         return True
 
+    def get_default_budget(self, kind: str) -> Optional[float]:
+        """The budget the admin set for good, for every "day" or each "user"; None = the server's, 0 = unlimited."""
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT budget_usd FROM default_budgets WHERE kind = ?", (kind,)).fetchone()
+        return float(row["budget_usd"]) if row else None
+
+    def set_default_budget(self, kind: str, budget_usd: Optional[float]) -> None:
+        """0 = unlimited, None = back to the server's."""
+        with self._get_connection() as conn:
+            if budget_usd is None:
+                conn.execute("DELETE FROM default_budgets WHERE kind = ?", (kind,))
+            else:
+                conn.execute("INSERT INTO default_budgets (kind, budget_usd) VALUES (?, ?) "
+                             "ON CONFLICT(kind) DO UPDATE SET budget_usd = excluded.budget_usd", (kind, float(budget_usd)))
+            conn.commit()
+
     def get_day_budget(self, day: str) -> Optional[float]:
-        """The budget the admin set for one UTC day (``YYYY-MM-DD``); None = the default, 0 = unlimited."""
+        """The budget the admin set for one UTC day (``YYYY-MM-DD``); None = that of every day, 0 = unlimited."""
         with self._get_connection() as conn:
             row = conn.execute("SELECT budget_usd FROM day_budgets WHERE day = ?", (day,)).fetchone()
         return float(row["budget_usd"]) if row else None
 
-    def set_day_budget(self, day: str, budget_usd: float) -> None:
+    def set_day_budget(self, day: str, budget_usd: Optional[float]) -> None:
+        """0 = unlimited, None = back to that of every day."""
         with self._get_connection() as conn:
-            conn.execute("INSERT INTO day_budgets (day, budget_usd) VALUES (?, ?) "
-                         "ON CONFLICT(day) DO UPDATE SET budget_usd = excluded.budget_usd", (day, float(budget_usd)))
+            if budget_usd is None:
+                conn.execute("DELETE FROM day_budgets WHERE day = ?", (day,))
+            else:
+                conn.execute("INSERT INTO day_budgets (day, budget_usd) VALUES (?, ?) "
+                             "ON CONFLICT(day) DO UPDATE SET budget_usd = excluded.budget_usd", (day, float(budget_usd)))
             conn.commit()
 
     def claim_notice(self, key: str, ttl_hours: Optional[float] = None, *, until: Optional[datetime] = None) -> bool:
