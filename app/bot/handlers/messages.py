@@ -174,7 +174,7 @@ async def submit(message: Message, job: Job) -> None:
 # ---------------------------------------------------------------------------
 Progress = Callable[[str | None, str | None], Awaitable[None]]  # (status text, job progress)
 
-PREPARE_SLOTS = 2  # messages of one user prepared at once for the running turn (downloads, Whisper, vision)
+PREPARE_SLOTS = 2  # messages of one user prepared at once for the running turn (downloads, transcription, vision)
 _prepare_slots: dict[str, asyncio.Semaphore] = {}
 _path_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
 _locks_loop: asyncio.AbstractEventLoop | None = None

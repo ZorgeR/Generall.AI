@@ -637,7 +637,7 @@ you, nothing is sent at all, and `/reminders` shows how many runs stayed quiet.
 
 - Telegram Bot Token
 - Anthropic API Key (for Claude Sonnet 5.6 and Haiku 5.5)
-- OpenAI API Key (for GPT-6.2 / GPT-6, gpt-image, Whisper and embeddings)
+- OpenAI API Key (for GPT-6.2 / GPT-6, gpt-image, transcription and embeddings)
 - ElevenLabs API Key (for voice synthesis)
 - Google API Key (for Gemini image generation) and a Google Cloud Agent Platform API key or service account (for Veo video)
 
@@ -712,7 +712,7 @@ The application is configured via environment variables in the `.env` file. Key 
 - `ANTHROPIC_API_KEY`: API key for Anthropic Claude models
 - `OPENAI_API_KEY`: API key for OpenAI GPT models
 - `GOOGLE_API_KEY`: API key for Gemini AI models
-- `OPENAI_API_KEY_WHISPER`: API key for OpenAI Whisper (voice transcription)
+- `OPENAI_API_KEY_WHISPER`: OpenAI API key for voice transcription (optional, `OPENAI_API_KEY` otherwise)
 - `TAVILY_API_KEY`: API key for Tavily search integration
 - `PERPLEXITY_API_KEY`: API key for Perplexity (deep research, on its Agent API)
 - `ELEVENLABS_API_KEY`: API key for ElevenLabs voice synthesis
@@ -749,7 +749,7 @@ parentheses; see the commented block in `.env.example`):
 - `OPENAI_MODEL` (`gpt-6.2-sol`): critique and the `describe_image` second opinion. `VIDEO_FRAMES_MODEL`
   (`gpt-6-luna`): video frame description. Both are reasoning models and get
   `OPENAI_REASONING_EFFORT` (`high`).
-- `WHISPER_MODEL` (`whisper-1`), `EMBEDDING_MODEL` (`text-embedding-3-small`, with
+- `WHISPER_MODEL` (`gpt-transcribe`; OpenAI ends `whisper-1` on 2027-02-26), `EMBEDDING_MODEL` (`text-embedding-3-small`, with
   `EMBEDDING_DIMENSION` `1536`; changing the model rebuilds every user's index in the background),
   `TTS_MODEL` (`eleven_multilingual_v2`).
 - `GPT_IMAGE_MODEL`, `GPT_IMAGE_MODEL_FAST`, `GEMINI_IMAGE_MODEL_FLASH` (`gemini-nano-banana-3`),

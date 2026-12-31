@@ -21,7 +21,7 @@ plus the tools of the user's MCP servers (a bearer token or an OAuth sign-in in 
 (transcript, summaries + embeddings, profile), and replies in Telegram. Claude drives
 the tool loop; OpenAI (`gpt-6.2-sol`) is only consulted by the optional critique step,
 which can force a rewrite, and by the `describe_image` second opinion. OpenAI, Google
-Gemini/Veo, Perplexity, Tavily, ElevenLabs, Twilio and Whisper otherwise serve specific
+Gemini/Veo, Perplexity, Tavily, ElevenLabs and Twilio otherwise serve specific
 side tasks.
 
 Every chat has its own job queue: messages are processed strictly in order per
@@ -57,7 +57,8 @@ workspace, send / update / list, widget queries becoming agent turns, the dispat
 resets (`test_limit_grants.py`: the quota on a real SQLite file, the paced sender with 429s / blocked users / restarts, the
 admin's form, the user's side), spending limits (`test_spend.py`: budgets, holds, prices; `test_budget_stop.py`: the
 agent core; `test_budget_ui.py`: /usage, /stats, requests to the admin, alerts; `test_paused_tasks.py`),
-deep research (`test_deep_research.py`: the client against a small server that speaks the Agent API), links in
+deep research (`test_deep_research.py`: the client against a small server that speaks the Agent API), transcription
+(`test_transcription.py`: the real OpenAI SDK against a fake server, long recordings cut by the real ffmpeg), links in
 workspaces (`test_safe_files.py`, `test_data_guard.py`, `test_workspace_*.py`, `test_media_ffmpeg.py`,
 `test_agent_memory_files.py`; `test_workspace_guard.py` reads the source and fails on a plain file call), downloads
 (`test_safe_fetch.py`), what logs and deploys may say (`test_content_log.py`, `test_private_logs.py`,
@@ -169,11 +170,11 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
     status.py               StatusMessage: rich status edited in place (progress blocks + Stop button → end-of-turn
                             summary with expandable tool calls, thinking, tokens/cost, action row; fail() = the error
                             text + Retry row through the same _final_edit fallbacks) with legacy-Markdown fallback
-    media.py                Whisper transcription, picture preparation for the agent (full-res JPEG + downscaled
+    media.py                transcription, picture preparation for the agent (full-res JPEG + downscaled
                             vision copy, image_for_vision), PDF limits (pdf_page_count / pdf_fits_as_block),
                             extract_document_text, the Claude/GPT describe_* fallbacks, video frames, TTS, ffmpeg setup;
                             ffmpeg / ffprobe are called directly with ONLY_MEDIA (protocol and container allow-list) before
-                            -i (pydub cannot pass it, so it only splits MP3s made here); paid calls take user_id= and
+                            -i (pydub cannot pass it, so it opens nothing); paid calls take user_id= and
                             leave a usage row (bot.spend.record)
     streaming.py            throttled draft streaming (rich drafts + <tg-thinking> block, plain draft fallback);
                             draft_id = Job.id with Telegram's Stop (can_stop), follow-ups block hidden, partial_text()
@@ -213,7 +214,7 @@ app/                        Python package root; the bot runs with cwd=app/ (Doc
                             reminders as scheduled tasks (task_prompt framing + QUIET_MARKER through run_turn, no
                             announcement; last_result / quiet_runs on the record); over a limit _hold_back skips a
                             repeating task's run and switches a one-time task off
-    clients.py              lazily built OpenAI/Whisper/Anthropic clients + model name constants
+    clients.py              lazily built OpenAI/transcription/Anthropic clients + model name constants
     stats_report.py         /stats data: collect() → StatsReport (stats_tracker queries; blocking, run in to_thread)
                             and the legacy-Markdown text views (Unicode bars, daily sparkline, deltas vs previous 30 days,
                             monospace lines ≤ LINE_WIDTH so phones don't wrap them)
@@ -1054,7 +1055,7 @@ titles). `external_reply` (a reply to another chat's message) gives origin + med
 topics: Telegram sets `reply_to_message` on every topic message to the topic's creation service message;
 `_is_topic_root` treats that as "no reply". Nothing is downloaded from the referenced message.
 
-- Voice notes: downloaded to `temp_audio/`, converted, Whisper-transcribed, deleted; only the
+- Voice notes: downloaded to `temp_audio/`, converted, transcribed, deleted; only the
   transcription reaches the agent (`speak=True` adds a TTS voice reply). Nothing is persisted.
 - Audio files: saved to `data/<uid>/audio/<original name>`; no transcription; prompt carries metadata + path.
 - Photos/albums (`_run_images`): **no pre-description** (no Claude/GPT describe calls, no
@@ -1069,7 +1070,7 @@ topics: Telegram sets `reply_to_message` on every topic message to the topic's c
   such and skipped; with none left the job stops ("❌ Could not process the image(s)."). Albums are buffered
   per `(chat_id, media_group_id)` and flushed 10 s after the last photo into ONE job.
 - Video/video notes: saved to `data/<uid>/videos/`, 4 frames to `data/<uid>/images/video_frame_*.jpg`,
-  frames described by `gpt-6-luna`, audio by Whisper; `speak=True`. (Unchanged: video is still described.)
+  frames described by `gpt-6-luna`, audio transcribed; `speak=True`. (Unchanged: video is still described.)
 - Documents (`_run_document`, saved to `data/<uid>/documents/<lowercased name>` first, re-uploads overwrite):
   `.pdf` within `media.PDF_MAX_BYTES` (20 MB) and `PDF_MAX_PAGES` (100, counted with pypdf) → a text block +
   `content.document_ref(path, title=name)` (the model reads the PDF itself); a larger or unparseable PDF →
@@ -1638,7 +1639,7 @@ Memory semantics worth knowing before touching `ChainOfThoughtAgent.generate_res
   into image output (`IMAGE_TOKEN_PRICES`) and text output, thinking tokens included (`IMAGE_TEXT_OUTPUT_PRICES`).
   The fast-model calls around the loop (classifier, quick answer, topic, summary, prune summaries:
   `ChainOfThoughtAgent._count_fast_call`), the judge, Tavily (model name `tavily`, `TAVILY_USD_PER_CREDIT`) and
-  Perplexity (`usage.cost.total_cost`, else `PERPLEXITY_HOLD_USD` of its effort) are in the trace too. Whisper, TTS and the
+  Perplexity (`usage.cost.total_cost`, else `PERPLEXITY_HOLD_USD` of its effort) are in the trace too. Transcription, TTS and the
   Claude descriptions of `bot/media.py` are recorded with `bot.spend.record` (a row of their own). Not counted:
   embeddings, SMS, S3, the server. Every new paid call must be recorded one of these ways, or the dollar budgets
   (see "Spending limits") do not see it; a model without a price counts as $0 (`models.unpriced_models()`, a
@@ -1731,7 +1732,7 @@ reasoning models and `{}` for anything else. No other file holds a model literal
 | Critique | `gpt-6.2-sol` structured output (`beta.chat.completions.parse`) (`OPENAI_MODEL`) | `reasoning_effort` = `high` (`OPENAI_REASONING_EFFORT`); no `temperature`/`max_tokens` | `agents/main.py` |
 | GPT vision: `describe_image(model="openai")` second opinion only (photos are no longer pre-described) | `gpt-6.2-sol` (`OPENAI_MODEL`) | `reasoning_effort` `high`; writes its own `usage_events` row | `bot/media.py` via `agents/vision_tools.py` |
 | Video frame description | `gpt-6-luna` (`VIDEO_FRAMES_MODEL`) | `reasoning_effort` `high`; no `max_completion_tokens` (it would cap reasoning + answer together) | `bot/media.py` |
-| Transcription | `whisper-1` (`WHISPER_MODEL`) via a second client keyed by `OPENAI_API_KEY_WHISPER` (falls back to `OPENAI_API_KEY`); >24 MB chunked | none | `bot/media.py` `transcribe_audio` |
+| Transcription | `gpt-transcribe` (`WHISPER_MODEL`; `whisper-1` and the gpt-4o transcription models are shut down by 2027-02-26) via a second client keyed by `OPENAI_API_KEY_WHISPER` (falls back to `OPENAI_API_KEY`); over 24 MB or 20 min in parts of 10 min that overlap by 10 s, each cut by ffmpeg right before it is sent; a failed part fails the whole | `response_format=json` (the only one documented for it), the last 15 words (at most `PROMPT_CHARS` 200 characters) of the part before as `prompt`; never `language` (`gpt-transcribe` takes `languages`); price per minute in `TRANSCRIPTION_USD_PER_MINUTE` | `bot/media.py` `transcribe_audio` |
 | Embeddings | `text-embedding-3-small` (`EMBEDDING_MODEL`), dim 1536 (`EMBEDDING_DIMENSION`, must match the model's vector size); a model change makes every existing index stale and it is rebuilt from `conversations/*.json` in the background (no manual migration; searches return nothing for that user until it finishes) | none; cosine over L2-normalized vectors (`IndexFlatIP`) | `agents/embeddings.py` |
 | MCP tool servers (the user's and the admin's) | `mcp>=2.2` client: streamable HTTP (`streamable_http_client` with an httpx2 client from `create_mcp_http_client` carrying the stored headers, the OAuth provider as `auth` and the request guard as an event hook) or legacy SSE (`sse_client(auth=…, httpx_client_factory=…)`), `ClientSession(read, write, read_timeout_seconds=…)`; the 1.x camelCase/`streamablehttp_client` branches are untested fallbacks | one connection per call, `initialize` → `call_tool`; the `mcp` import (~0.8 s) is lazy inside `open_transport` / `client_session` (tests replace them, or put an `httpx2.MockTransport` in `mcp_tools.HTTP_TRANSPORT`) | `agents/mcp_tools.py`, `bot/mcp_store.py` |
 | MCP OAuth sign-in | `mcp.client.auth.OAuthClientProvider` (RFC 9728 protected resource metadata, RFC 8414 AS metadata, RFC 7591 dynamic registration as a public client "GALL.AI" with `token_endpoint_auth_method: none`, PKCE S256, its own `state`, RFC 8707 `resource`, refresh); our `TokenStorage` (`oauth_flow.OAuthStorage`); the SDK's default `validate_resource_url`; no `client_metadata_url` (no CIMD document is hosted) | redirect URI `PUBLIC_BASE_URL/oauth/callback` (`application_type: web`) or `http://localhost:8765/oauth/callback` (`native`, the copy-paste fallback) | `bot/oauth_flow.py`, `bot/oauth_web.py` |
@@ -1744,7 +1745,7 @@ reasoning models and `{}` for anything else. No other file holds a model literal
 | SMS | Twilio | `agents/sms_tools.py` |
 | Object storage | boto3 S3-compatible, presigned URL 1 h | `agents/file_ops.py` |
 
-Client construction: `bot/clients.py` builds OpenAI/Whisper/Anthropic lazily on first use. The agent
+Client construction: `bot/clients.py` builds OpenAI/transcription/Anthropic lazily on first use. The agent
 package still builds `OpenAI`, `genai.Client`, `AsyncAnthropic` and `TavilyClient` at import time;
 the first two raise immediately if their key is missing. Twilio, boto3, `TavilyClient` in
 SearchTools and the embeddings `OpenAI` are per instance; ElevenLabs is per call in a worker thread.

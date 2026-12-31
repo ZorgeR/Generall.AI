@@ -37,10 +37,10 @@ from models import (
     TTS_USD_PER_1K_CHARS,
     VIDEO_FRAMES_MODEL,
     WHISPER_MODEL,
-    WHISPER_USD_PER_MINUTE,
     anthropic_request_options,
     anthropic_text,
     estimate_cost,
+    estimate_transcription_cost,
     openai_reasoning_options,
 )
 from bot.config import config
@@ -75,10 +75,18 @@ _JPEG_QUALITIES = (90, 80, 70, 60, 50)
 # What ffmpeg and ffprobe may take an upload for. They go by content, not by name: a playlist, a
 # manifest or a concat script named .mp4 would make them open every file or address it lists.
 # pydub's ``from_file`` cannot pass these (its ``parameters`` go after the output, and it probes the
-# file first), so it only ever gets audio that ffmpeg has written here.
+# file first), so nothing here is opened with it.
 MEDIA_FORMATS = "mov,matroska,avi,mpegts,mpeg,flv,asf,ogg,mp3,wav,aac,flac,amr"
 ONLY_MEDIA = ("-protocol_whitelist", "file,pipe", "-format_whitelist", MEDIA_FORMATS)  # goes before -i
 CONVERT_TIMEOUT = 900  # seconds for one audio conversion (a long video)
+
+# One transcription request: OpenAI takes files up to 25 MB. It names no length limit for gpt-transcribe, but
+# its gpt-4o models refused audio past about 23 minutes, which a voice message reaches at half that size.
+# Longer recordings go in parts, each starting a little before the last one ended.
+TRANSCRIBE_MAX_BYTES = 24 * 1024 * 1024
+TRANSCRIBE_MAX_SECONDS = 20 * 60
+PART_SECONDS, PART_OVERLAP_SECONDS = 10 * 60, 10
+PROMPT_CHARS = 200  # of the part before; too long a prompt is refused, and some languages have no spaces to count words by
 
 
 def describe_type_for(extension: str) -> str:
@@ -568,68 +576,72 @@ async def describe_document(question: str, file_path: str, user_id: str | None =
 # ---------------------------------------------------------------------------
 def _media_seconds(path: str) -> float:
     """The duration ffprobe reports (of a file in ``temp_audio/``)."""
+    from pydub import utils
+
     return float(_ffmpeg(
-        "ffprobe", *ONLY_MEDIA, "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", "-i", path, timeout=30,
+        utils.get_prober_name(), *ONLY_MEDIA, "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", "-i", path, timeout=30,
     ))
 
 
-async def transcribe_audio(audio_file_path: str, user_id: str | None = None) -> str | None:
-    """Transcribe an MP3 in ``temp_audio/`` with Whisper; files over 24 MB are split into overlapping chunks."""
-    max_size = 24 * 1024 * 1024
-    file_size = os.path.getsize(audio_file_path)
+def _audio_seconds(path: str) -> float:
+    try:
+        return _media_seconds(path)
+    except Exception:  # noqa: BLE001 - no ffprobe: from the size, as a mono MP3 of 64 kbit/s
+        return os.path.getsize(path) / 8_000
 
-    def _transcribe(path: str, prompt: str = "") -> str:
-        try:  # measured first: a stopped message has its file removed while Whisper still works, and bills
-            seconds = _media_seconds(path) if user_id else 0.0
-        except Exception:  # noqa: BLE001 - no ffprobe: from the size, as a mono MP3 of 64 kbit/s
-            seconds = os.path.getsize(path) / 8_000
-        with open(path, "rb") as audio:  # trusted path: temp_audio/
-            kwargs = {"model": WHISPER_MODEL, "file": audio, "response_format": "text"}
-            if prompt:
-                kwargs["prompt"] = prompt
-            text = whisper_client().audio.transcriptions.create(**kwargs)
-        if user_id:
-            spend.record(user_id, WHISPER_MODEL, seconds / 60 * WHISPER_USD_PER_MINUTE)
-        return text
 
-    if file_size <= max_size:
-        text = await asyncio.to_thread(_transcribe, audio_file_path)
-        return text or None
+def _transcribe(path: str, seconds: float, user_id: str | None, prompt: str = "") -> str:
+    with open(path, "rb") as audio:  # trusted path: temp_audio/
+        kwargs = {"model": WHISPER_MODEL, "file": audio, "response_format": "json"}  # gpt-transcribe documents no other
+        if prompt:
+            kwargs["prompt"] = prompt
+        text = whisper_client().audio.transcriptions.create(**kwargs).text
+    if user_id:
+        spend.record(user_id, WHISPER_MODEL, estimate_transcription_cost(WHISPER_MODEL, seconds))
+    return (text or "").strip()
 
-    logger.info("Audio file %.1f MB exceeds limit, splitting into chunks", file_size / 1024 / 1024)
+
+def _transcribe_part(path: str, start: int, user_id: str | None, prompt: str) -> str:
+    """Cut one part out and transcribe it, in one worker thread: a stopped message leaves no file behind."""
     from pydub import AudioSegment
 
-    def _split() -> list[str]:
-        audio = AudioSegment.from_file(audio_file_path)  # trusted path: temp_audio/, an MP3 of convert_audio
-        chunk_ms, overlap_ms = 10 * 60 * 1000, 10 * 1000
-        step = chunk_ms - overlap_ms
-        ensure_temp_dirs()
-        paths = []
-        for start in range(0, len(audio), step):
-            end = min(start + chunk_ms, len(audio))
-            path = os.path.join(TEMP_AUDIO, f"chunk_{uuid.uuid4()}.mp3")
-            audio[start:end].export(path, format="mp3", parameters=["-q:a", "5"])  # trusted path: temp_audio/
-            paths.append(path)
-            if end >= len(audio):
-                break
-        return paths
-
-    chunk_paths: list[str] = []
+    ensure_temp_dirs()
+    part = os.path.join(TEMP_AUDIO, f"part_{uuid.uuid4()}.mp3")
     try:
-        chunk_paths = await asyncio.to_thread(_split)
-        transcriptions: list[str] = []
-        for i, path in enumerate(chunk_paths):
-            prompt = " ".join(transcriptions[-1].split()[-15:]) if transcriptions else ""
-            text = await asyncio.to_thread(_transcribe, path, prompt)
-            if text:
-                transcriptions.append(text)
-            logger.info("Transcribed chunk %d/%d", i + 1, len(chunk_paths))
-        return " ".join(transcriptions) if transcriptions else None
-    except Exception as e:  # noqa: BLE001
-        logger.error("Error splitting and transcribing audio: %s", content_log.error(e))
-        return None
+        _ffmpeg(
+            AudioSegment.converter, "-y", "-ss", str(start), *ONLY_MEDIA, "-i", path, "-t", str(PART_SECONDS), "-q:a", "5", part,
+            timeout=CONVERT_TIMEOUT,
+        )
+        return _transcribe(part, _audio_seconds(part), user_id, prompt)
     finally:
-        remove_files(chunk_paths)
+        remove_files([part])
+
+
+def part_starts(seconds: float) -> list[int]:
+    """Where the parts of a long recording begin (seconds)."""
+    starts = [0]
+    while starts[-1] + PART_SECONDS < seconds:
+        starts.append(starts[-1] + PART_SECONDS - PART_OVERLAP_SECONDS)
+    return starts
+
+
+async def transcribe_audio(audio_file_path: str, user_id: str | None = None) -> str | None:
+    """Transcribe an MP3 in ``temp_audio/``; one too big or too long for a single request goes in overlapping
+    parts. None when nothing was said; a failed request is raised, also that of a single part."""
+    # Measured before the request: a stopped message has its file removed while the model still works, and bills.
+    seconds = await asyncio.to_thread(_audio_seconds, audio_file_path)
+    size = os.path.getsize(audio_file_path)
+    if size <= TRANSCRIBE_MAX_BYTES and seconds <= TRANSCRIBE_MAX_SECONDS:
+        return await asyncio.to_thread(_transcribe, audio_file_path, seconds, user_id) or None
+
+    logger.info("Transcribing %.0f minutes of audio (%.1f MB) in parts", seconds / 60, size / 1024 / 1024)
+    texts: list[str] = []
+    for start in part_starts(seconds):
+        prompt = " ".join(texts[-1].split()[-15:])[-PROMPT_CHARS:] if texts else ""
+        text = await asyncio.to_thread(_transcribe_part, audio_file_path, start, user_id, prompt)
+        if text:
+            texts.append(text)
+    return " ".join(texts) or None
 
 
 async def extract_video_screenshots(video_path: str) -> list[str]:

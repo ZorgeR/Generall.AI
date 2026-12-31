@@ -78,9 +78,10 @@ OPENAI_REASONING_EFFORT = _env("OPENAI_REASONING_EFFORT", "high")
 OPENAI_REASONING_MODELS = frozenset({OPENAI_MODEL, VIDEO_FRAMES_MODEL})
 
 # ---------------------------------------------------------------------------
-# Transcription (bot/media.py) - OpenAI Whisper, no request options
+# Transcription (bot/media.py) - OpenAI, no request options. The name is older than the model:
+# OpenAI shuts whisper-1 and the gpt-4o transcription models down by 2027-02-26.
 # ---------------------------------------------------------------------------
-WHISPER_MODEL = _env("WHISPER_MODEL", "whisper-1")
+WHISPER_MODEL = _env("WHISPER_MODEL", "gpt-transcribe")
 
 # ---------------------------------------------------------------------------
 # Embeddings (agents/embeddings.py) - semantic memory over past conversations.
@@ -388,7 +389,7 @@ def openai_reasoning_options(model: str) -> dict:
     """kwargs for ``chat.completions.create`` / ``.parse`` on an OpenAI model.
 
     Returns ``{"reasoning_effort": ...}`` for the reasoning models (OPENAI_MODEL,
-    VIDEO_FRAMES_MODEL) and nothing for everything else (Whisper, embeddings,
+    VIDEO_FRAMES_MODEL) and nothing for everything else (transcription, embeddings,
     image models), so callers can splat it unconditionally.
     """
     if model in OPENAI_REASONING_MODELS:
@@ -518,7 +519,7 @@ def estimate_video_cost(model: str, seconds: float) -> float | None:
 # (bot/spend.py) see them too. Not covered: SMS (the price depends on the country),
 # embeddings (fractions of a cent a month), S3 storage and the server itself.
 # ---------------------------------------------------------------------------
-WHISPER_USD_PER_MINUTE = 0.006
+TRANSCRIPTION_USD_PER_MINUTE = {"gpt-transcribe": 0.0045, "whisper-1": 0.006}
 TTS_USD_PER_1K_CHARS = 0.10  # ElevenLabs Multilingual v2, pay as you go
 TAVILY_USD_PER_CREDIT = 0.008  # a basic search is one credit, an advanced one two
 # What a deep_research run may cost, by effort: set aside before it starts, and counted when Perplexity
@@ -573,9 +574,15 @@ def estimate_tool_cost(tool_name: str, tool_args: dict | None = None) -> float:
     return 0.0
 
 
+def estimate_transcription_cost(model: str, seconds: float) -> float:
+    """USD estimate for ``seconds`` of transcribed audio, 0 when the model has no price."""
+    return seconds / 60 * TRANSCRIPTION_USD_PER_MINUTE.get(model, 0.0)
+
+
 def unpriced_models() -> list[str]:
     """Configured models without a price above: their use is recorded, but costs $0 for the budgets."""
     images = {b.model for b in (*IMAGE_BACKENDS.values(), *ANIMATION_BACKENDS.values())} | {GEMINI_IMAGE_MODEL_PRO, GEMINI_LAYER_MODEL}
     tokens = {ANTHROPIC_MODEL, ANTHROPIC_MODEL_FAST, OPENAI_MODEL, VIDEO_FRAMES_MODEL}
     videos = {VEO_MODEL} if VIDEO_TOOLS_ENABLED else set()
-    return sorted((tokens - set(MODEL_PRICES)) | (images - set(IMAGE_TOKEN_PRICES)) | (videos - set(VIDEO_PRICES_PER_SECOND)))
+    speech = {WHISPER_MODEL} - set(TRANSCRIPTION_USD_PER_MINUTE)
+    return sorted((tokens - set(MODEL_PRICES)) | (images - set(IMAGE_TOKEN_PRICES)) | (videos - set(VIDEO_PRICES_PER_SECOND)) | speech)
